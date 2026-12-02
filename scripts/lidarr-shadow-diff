@@ -3,7 +3,7 @@
 
     scripts/lidarr-shadow-diff LIDARR_URL CELLARR_URL [--lidarr-key K] [--cellarr-key K]
                                [--sample N] [--no-albums] [--max-shown N] [--report FILE]
-                               [--known] [--show-expected]
+                               [--known] [--show-expected] [--snapshot-at TIME]
 
 Keys default to $LIDARR_API_KEY / $CELLARR_API_KEY. Only GET requests are made, to
 both: it is safe to run against production. Compares what a cutover has to preserve:
@@ -30,6 +30,18 @@ a root folder id differing for the same path; album pressings that differ only i
 which one is pinned. Anything else stays a DIFF. --known also compares the enabled
 flags of indexers and download clients. --show-expected lists the expected lines
 (default: only their counts). Without --known nothing is classified.
+--snapshot-at S (default: $SHADOW_SNAPSHOT_AT, else the first line of
+/scratch/snapshot-at when present, else none) makes the diff drift-aware. S is the
+UTC time (YYYY-MM-DDTHH:MM:SSZ) the shadow's snapshot of Lidarr was taken. Lidarr keeps
+importing afterwards, so a difference that is explained by something that changed in
+Lidarr AFTER S is reported as DRIFT: printed, never counted, exit status unaffected.
+Matched narrowly (each needs a GET on Lidarr to prove it, otherwise it stays a DIFF):
+  - album wanted only in cellarr: Lidarr has track files for it and the newest was added after S
+  - album wanted only in Lidarr: a history record for it is dated after S
+  - artist statistics.trackFileCount: Lidarr minus cellarr equals the artist's track files added after S
+  - wanted/missing total: dropped only when the difference equals the drift albums' net effect
+  - a sampled track file only in Lidarr, added after S
+Without a snapshot time nothing is classified as drift (behaviour as before).
 Self-test: python3 -I scripts/test_lidarr_shadow_diff.py
 Standard library only.
 """
@@ -37,6 +49,7 @@ import argparse
 import json
 import os
 import random
+import re
 import sys
 import time
 import urllib.error
@@ -81,6 +94,7 @@ class Report:
         self.show_expected = show_expected
         self.sections = {}
         self.expected = {}
+        self.drifted = {}
 
     def diff(self, section, message, expected=False):
         if expected and self.known:
@@ -88,6 +102,11 @@ class Report:
             self.sections.setdefault(section, [])
             return
         self.sections.setdefault(section, []).append(message)
+
+    def drift(self, section, message):
+        """A difference explained by a change in Lidarr after the snapshot: shown, never counted."""
+        self.drifted.setdefault(section, []).append(message)
+        self.sections.setdefault(section, [])
 
     def ok(self, section):
         self.sections.setdefault(section, [])
@@ -112,6 +131,14 @@ class Report:
                         lines.append(f"         {m}")
                     if len(items) > self.max_shown:
                         lines.append(f"         ... and {len(items) - self.max_shown} more")
+        n_drift = sum(len(v) for v in self.drifted.values())
+        if n_drift:
+            lines.append(f"DRIFT ({n_drift}) changed in Lidarr after the snapshot, not counted")
+            for section, items in self.drifted.items():
+                for m in items[: self.max_shown * 5]:
+                    lines.append(f"       DRIFT {section}: {m}")
+                if len(items) > self.max_shown * 5:
+                    lines.append(f"       ... and {len(items) - self.max_shown * 5} more {section} drift")
         return "\n".join(lines), bad
 
 
@@ -148,18 +175,74 @@ def compare_rootfolders(report, live, shadow):
     report.ok("/rootfolder")
 
 
-def compare_rows(report, section, live, shadow, fields):
+class Drift:
+    """Decides whether a difference is explained by a change in Lidarr after the snapshot.
+
+    Every check asks Lidarr (GET only); a failed or odd answer means "not drift".
+    """
+
+    def __init__(self, live, since):
+        self.live = live
+        self.since = since
+
+    def _get(self, path):
+        try:
+            return self.live.get(path)
+        except SystemExit:
+            return None
+
+    def after(self, value):
+        return isinstance(value, str) and value > self.since
+
+    def trackfile_row(self, row):
+        return self.after(row.get("dateAdded"))
+
+    def album_imported(self, album_id):
+        """Wanted only in cellarr: Lidarr has files for it, the newest added after the snapshot."""
+        album = self._get(f"/album/{album_id}")
+        if not isinstance(album, dict) or not ((album.get("statistics") or {}).get("trackFileCount") or 0) > 0:
+            return False
+        files = self._get(f"/trackfile?albumId={album_id}")
+        added = [f.get("dateAdded") for f in files or [] if isinstance(f, dict) and isinstance(f.get("dateAdded"), str)]
+        return bool(added) and self.after(max(added))
+
+    def album_history(self, album_id):
+        """Wanted only in Lidarr: an event for it after the snapshot."""
+        body = self._get(f"/history?albumId={album_id}&pageSize=20&sortKey=date&sortDirection=descending")
+        records = body.get("records") if isinstance(body, dict) else body
+        return any(isinstance(r, dict) and self.after(r.get("date")) for r in records or [])
+
+    def artist_count(self, artist_id, va, vb):
+        """Lidarr's track file count is higher by exactly the files added after the snapshot."""
+        if not isinstance(va, int) or not isinstance(vb, int):
+            return False
+        files = self._get(f"/trackfile?artistId={artist_id}")
+        n = sum(1 for f in files or [] if isinstance(f, dict) and self.after(f.get("dateAdded")))
+        return n > 0 and va - vb == n
+
+
+def compare_rows(report, section, live, shadow, fields, drift=None):
     a, b = by_id(live), by_id(shadow)
     for i in sorted(set(a) - set(b), key=str):
-        report.diff(section, f"id {i} only in Lidarr ({a[i].get(fields[0])!r})")
+        msg = f"id {i} only in Lidarr ({a[i].get(fields[0])!r})"
+        if drift and section == "track files" and drift.trackfile_row(a[i]):
+            report.drift(section, msg + ", added after the snapshot")
+        else:
+            report.diff(section, msg)
     for i in sorted(set(b) - set(a), key=str):
         report.diff(section, f"id {i} only in cellarr ({b[i].get(fields[0])!r})")
     for i in sorted(set(a) & set(b), key=str):
         for f in fields:
             va, vb = pick(a[i], f), pick(b[i], f)
             if norm(va) != norm(vb):
-                report.diff(section, f"id {i} {f}: Lidarr {va!r}, cellarr {vb!r}",
-                            expected=expected_field(section, f, va, vb))
+                msg = f"id {i} {f}: Lidarr {va!r}, cellarr {vb!r}"
+                if expected_field(section, f, va, vb) and report.known:
+                    report.diff(section, msg, expected=True)
+                elif drift and section == "artists" and f == "statistics.trackFileCount" \
+                        and drift.artist_count(i, va, vb):
+                    report.drift(section, msg + ", files added after the snapshot")
+                else:
+                    report.diff(section, msg)
     report.ok(section)
 
 
@@ -197,7 +280,11 @@ def main():
     ap.add_argument("--known", action="store_true",
                     help="classify known-expected differences as EXPECTED (exit status ignores them)")
     ap.add_argument("--show-expected", action="store_true", help="list the expected lines, not just counts")
+    ap.add_argument("--snapshot-at", default=None,
+                    help="UTC time of the shadow's snapshot, YYYY-MM-DDTHH:MM:SSZ; differences caused by Lidarr "
+                         "changing after it are DRIFT (default: $SHADOW_SNAPSHOT_AT, else /scratch/snapshot-at)")
     a = ap.parse_args()
+    a.snapshot_at = snapshot_time(a.snapshot_at)
     live = Api(a.lidarr, a.lidarr_key, "Lidarr")
     shadow = Api(a.cellarr, a.cellarr_key or a.lidarr_key, "cellarr")
     text, bad = run(a, live, shadow)
@@ -208,10 +295,29 @@ def main():
     sys.exit(1 if bad else 0)
 
 
+def snapshot_time(given, path="/scratch/snapshot-at"):
+    """The snapshot time from --snapshot-at, $SHADOW_SNAPSHOT_AT or the marker file; None when unknown."""
+    value = given or os.environ.get("SHADOW_SNAPSHOT_AT")
+    if not value:
+        try:
+            with open(path) as fh:
+                value = fh.readline()
+        except OSError:
+            value = None
+    value = (value or "").strip()
+    if not value:
+        return None
+    if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", value):
+        raise SystemExit(f"snapshot time {value!r} is not YYYY-MM-DDTHH:MM:SSZ")
+    return value
+
+
 def run(a, live, shadow):
     """Compare two Api-like objects; return (report text, number of DIFF lines)."""
     report = Report(a.max_shown, a.known, a.show_expected)
     started = time.time()
+    since = getattr(a, "snapshot_at", None)
+    drift = Drift(live, since) if since else None
 
     # --- config -----------------------------------------------------------------
     for path, fields in [
@@ -250,7 +356,7 @@ def run(a, live, shadow):
     compare_rows(report, "artists", artists_live, artists_shadow, [
         "artistName", "foreignArtistId", "path", "monitored", "monitorNewItems",
         "qualityProfileId", "metadataProfileId", "statistics.trackFileCount",
-    ])
+    ], drift)
 
     # --- albums -----------------------------------------------------------------
     if not a.no_albums:
@@ -280,19 +386,34 @@ def run(a, live, shadow):
         compare_rows(report, "track files",
                      live.get(f"/trackfile?artistId={artist}", timeout=300),
                      shadow.get(f"/trackfile?artistId={artist}", timeout=300),
-                     ["path", "albumId", "quality.quality.name", "size"])
+                     ["path", "albumId", "quality.quality.name", "size"], drift)
 
     # --- wanted and queue -------------------------------------------------------
     wl, wl_total = live.paged("/wanted/missing?sortKey=id&sortDirection=ascending&monitored=true")
     ws, ws_total = shadow.paged("/wanted/missing?sortKey=id&sortDirection=ascending&monitored=true")
     only_l = {r["id"] for r in wl} - {r["id"] for r in ws}
     only_s = {r["id"] for r in ws} - {r["id"] for r in wl}
-    if wl_total != ws_total:
-        report.diff("wanted/missing", f"total {wl_total} vs {ws_total}")
+    drift_l, drift_s, lines = 0, 0, []
     for i in sorted(only_l)[:500]:
-        report.diff("wanted/missing", f"album {i} wanted only in Lidarr")
+        if drift and drift.album_history(i):
+            drift_l += 1
+            lines.append(("drift", f"album {i} wanted only in Lidarr, history after the snapshot"))
+        else:
+            lines.append(("diff", f"album {i} wanted only in Lidarr"))
     for i in sorted(only_s)[:500]:
-        report.diff("wanted/missing", f"album {i} wanted only in cellarr")
+        if drift and drift.album_imported(i):
+            drift_s += 1
+            lines.append(("drift", f"album {i} wanted only in cellarr, imported in Lidarr after the snapshot"))
+        else:
+            lines.append(("diff", f"album {i} wanted only in cellarr"))
+    if wl_total != ws_total:
+        # Lidarr's count is higher by the drift albums only it wants, lower by those only cellarr wants.
+        if drift and wl_total - ws_total == drift_l - drift_s:
+            report.drift("wanted/missing", f"total {wl_total} vs {ws_total}, exactly the drift albums")
+        else:
+            report.diff("wanted/missing", f"total {wl_total} vs {ws_total}")
+    for kind, msg in lines:
+        (report.drift if kind == "drift" else report.diff)("wanted/missing", msg)
     report.ok("wanted/missing")
 
     ql, _ = live.paged("/queue?includeUnknownArtistItems=true")
