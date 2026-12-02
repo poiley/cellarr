@@ -3,7 +3,7 @@
 
     scripts/lidarr-shadow-diff LIDARR_URL CELLARR_URL [--lidarr-key K] [--cellarr-key K]
                                [--sample N] [--no-albums] [--max-shown N] [--report FILE]
-                               [--known] [--show-expected] [--snapshot-at TIME]
+                               [--known] [--show-expected] [--snapshot-at TIME] [--wanted-single]
 
 Keys default to $LIDARR_API_KEY / $CELLARR_API_KEY. Only GET requests are made, to
 both: it is safe to run against production. Compares what a cutover has to preserve:
@@ -42,9 +42,9 @@ Matched narrowly (each needs a GET on Lidarr to prove it, otherwise it stays a D
   - wanted/missing total: dropped only when the difference equals the drift albums' net effect
   - a sampled track file only in Lidarr, added after S
 Without a snapshot time nothing is classified as drift (behaviour as before).
-Lidarr's wanted list is read in ONE request (offset paging skips a row whenever a lower one
+--wanted-single reads Lidarr's wanted list in ONE request (offset paging skips a row whenever a lower one
 leaves the list between two page fetches); a difference that vanishes on a second read is
-reported as LISTING, not counted. Needs ~2 GiB for ~50k wanted albums.
+reported as LISTING, not counted (with or without the flag). The flag needs ~2 GiB for ~50k wanted albums.
 Self-test: python3 -I scripts/test_lidarr_shadow_diff.py
 Standard library only.
 """
@@ -305,6 +305,9 @@ def main():
     ap.add_argument("--known", action="store_true",
                     help="classify known-expected differences as EXPECTED (exit status ignores them)")
     ap.add_argument("--show-expected", action="store_true", help="list the expected lines, not just counts")
+    ap.add_argument("--wanted-single", action="store_true",
+                    help="read Lidarr's wanted list in one request (consistent; ~2 GiB for 50k albums) "
+                         "instead of offset paging, which can skip a row while Lidarr imports")
     ap.add_argument("--snapshot-at", default=None,
                     help="UTC time of the shadow's snapshot, YYYY-MM-DDTHH:MM:SSZ; differences caused by Lidarr "
                          "changing after it are DRIFT (default: $SHADOW_SNAPSHOT_AT, else /scratch/snapshot-at)")
@@ -417,7 +420,7 @@ def run(a, live, shadow):
     wanted_path = "/wanted/missing?sortKey=id&sortDirection=ascending&monitored=true"
 
     def wanted():
-        wl, wl_total = getattr(live, "wanted_once", live.paged)(wanted_path)
+        wl, wl_total = (live.wanted_once if getattr(a, "wanted_single", False) else live.paged)(wanted_path)
         # The shadow is static (no jobs), so paging it is consistent; only live Lidarr needs one request.
         ws, ws_total = shadow.paged(wanted_path)
         ids_l, ids_s = {r["id"] for r in wl}, {r["id"] for r in ws}

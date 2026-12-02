@@ -202,7 +202,7 @@ class DriftAware(unittest.TestCase):
         live["/wanted/missing"] = [{"id": 2}, {"id": 43566}]
         shadow["/wanted/missing"] = [{"id": 2}, {"id": 43566}]
         args = types.SimpleNamespace(max_shown=20, known=True, show_expected=True, no_albums=True, sample=0,
-                                     snapshot_at=None)
+                                     snapshot_at=None, wanted_single=True)
 
         def go(always):
             return sd.run(args, Flaky(live, 43566, always), FakeApi(shadow))
