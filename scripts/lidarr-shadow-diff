@@ -42,6 +42,9 @@ Matched narrowly (each needs a GET on Lidarr to prove it, otherwise it stays a D
   - wanted/missing total: dropped only when the difference equals the drift albums' net effect
   - a sampled track file only in Lidarr, added after S
 Without a snapshot time nothing is classified as drift (behaviour as before).
+Lidarr's wanted list is read in ONE request (offset paging skips a row whenever a lower one
+leaves the list between two page fetches); a difference that vanishes on a second read is
+reported as LISTING, not counted. Needs ~2 GiB for ~50k wanted albums.
 Self-test: python3 -I scripts/test_lidarr_shadow_diff.py
 Standard library only.
 """
@@ -87,6 +90,16 @@ class Api:
             page += 1
 
 
+    def wanted_once(self, path):
+        """A list in ONE request, so it is a single consistent view: offset paging over a library
+        that keeps importing skips a row whenever a lower one leaves between two page fetches."""
+        sep = "&" if "?" in path else "?"
+        total = (self.get(f"{path}{sep}page=1&pageSize=1") or {}).get("totalRecords") or 0
+        body = self.get(f"{path}{sep}page=1&pageSize={total + 200}", timeout=1800) or {}
+        # Only the ids are compared: drop the rest now, these rows are large (an album and its artist).
+        return [{"id": r.get("id")} for r in body.get("records") or []], total
+
+
 class Report:
     def __init__(self, max_shown, known=False, show_expected=False):
         self.max_shown = max_shown
@@ -95,6 +108,7 @@ class Report:
         self.sections = {}
         self.expected = {}
         self.drifted = {}
+        self.listings = {}
 
     def diff(self, section, message, expected=False):
         if expected and self.known:
@@ -106,6 +120,11 @@ class Report:
     def drift(self, section, message):
         """A difference explained by a change in Lidarr after the snapshot: shown, never counted."""
         self.drifted.setdefault(section, []).append(message)
+        self.sections.setdefault(section, [])
+
+    def listing(self, section, message):
+        """A difference that was only the listing changing while it was read: shown, never counted."""
+        self.listings.setdefault(section, []).append(message)
         self.sections.setdefault(section, [])
 
     def ok(self, section):
@@ -139,6 +158,12 @@ class Report:
                     lines.append(f"       DRIFT {section}: {m}")
                 if len(items) > self.max_shown * 5:
                     lines.append(f"       ... and {len(items) - self.max_shown * 5} more {section} drift")
+        n_list = sum(len(v) for v in self.listings.values())
+        if n_list:
+            lines.append(f"LISTING ({n_list}) absent from one read of a list, present in the next, not counted")
+            for section, items in self.listings.items():
+                for m in items[: self.max_shown * 5]:
+                    lines.append(f"       LISTING {section}: {m}")
         return "\n".join(lines), bad
 
 
@@ -389,10 +414,24 @@ def run(a, live, shadow):
                      ["path", "albumId", "quality.quality.name", "size"], drift)
 
     # --- wanted and queue -------------------------------------------------------
-    wl, wl_total = live.paged("/wanted/missing?sortKey=id&sortDirection=ascending&monitored=true")
-    ws, ws_total = shadow.paged("/wanted/missing?sortKey=id&sortDirection=ascending&monitored=true")
-    only_l = {r["id"] for r in wl} - {r["id"] for r in ws}
-    only_s = {r["id"] for r in ws} - {r["id"] for r in wl}
+    wanted_path = "/wanted/missing?sortKey=id&sortDirection=ascending&monitored=true"
+
+    def wanted():
+        wl, wl_total = getattr(live, "wanted_once", live.paged)(wanted_path)
+        # The shadow is static (no jobs), so paging it is consistent; only live Lidarr needs one request.
+        ws, ws_total = shadow.paged(wanted_path)
+        ids_l, ids_s = {r["id"] for r in wl}, {r["id"] for r in ws}
+        return wl_total, ws_total, ids_l - ids_s, ids_s - ids_l
+
+    wl_total, ws_total, only_l, only_s = wanted()
+    listing = []
+    if only_l or only_s or wl_total != ws_total:
+        # Read both lists again: what differs in both reads is real, what differs in one is the
+        # listing changing while it was read.
+        first = (only_l, only_s)
+        wl_total, ws_total, only_l, only_s = wanted()
+        for i in sorted((first[0] | first[1]) - (only_l | only_s))[:500]:
+            listing.append(f"album {i} differed in the first read of the wanted lists only")
     drift_l, drift_s, lines = 0, 0, []
     for i in sorted(only_l)[:500]:
         if drift and drift.album_history(i):
@@ -412,6 +451,8 @@ def run(a, live, shadow):
             report.drift("wanted/missing", f"total {wl_total} vs {ws_total}, exactly the drift albums")
         else:
             report.diff("wanted/missing", f"total {wl_total} vs {ws_total}")
+    for msg in listing:
+        report.listing("wanted/missing", msg)
     for kind, msg in lines:
         (report.drift if kind == "drift" else report.diff)("wanted/missing", msg)
     report.ok("wanted/missing")

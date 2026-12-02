@@ -182,6 +182,37 @@ class DriftAware(unittest.TestCase):
         self.assertEqual(bad, 1, text)
         self.assertIn("DIFF wanted/missing", text)
 
+    def test_listing_skip_is_not_counted_but_persistent_difference_is(self):
+        class Flaky(FakeApi):
+            """Drops one id from the first read of the wanted list, as offset paging does."""
+            def __init__(self, data, drop, always=False):
+                super().__init__(data)
+                self.calls, self.drop, self.always = 0, drop, always
+
+            def wanted_once(self, path):
+                self.calls += 1
+                rows = copy.deepcopy(self.data["/wanted/missing"])
+                total = len(rows)
+                if self.calls == 1 or self.always:
+                    rows = [r for r in rows if r["id"] != self.drop]
+                    total -= 1  # the total comes from the last page, so it drifts too
+                return rows, total
+
+        live, shadow = base(), base()
+        live["/wanted/missing"] = [{"id": 2}, {"id": 43566}]
+        shadow["/wanted/missing"] = [{"id": 2}, {"id": 43566}]
+        args = types.SimpleNamespace(max_shown=20, known=True, show_expected=True, no_albums=True, sample=0,
+                                     snapshot_at=None)
+
+        def go(always):
+            return sd.run(args, Flaky(live, 43566, always), FakeApi(shadow))
+        text, bad = go(False)
+        self.assertEqual(bad, 0, text)
+        self.assertIn("LISTING wanted/missing: album 43566", text)
+        text, bad = go(True)  # missing in every read: a real difference
+        self.assertGreater(bad, 0, text)
+        self.assertNotIn("LISTING wanted", text)
+
     def test_no_snapshot_time_is_old_behaviour(self):
         live, shadow = base(), base()
         shadow["/wanted/missing"] = [{"id": 2}, {"id": 9}]
