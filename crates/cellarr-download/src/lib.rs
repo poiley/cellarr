@@ -10,6 +10,10 @@
 //! - [`RtorrentClient`] — torrent, XML-RPC over HTTP (`/RPC2`/httprpc) + `d.custom1` label.
 //! - [`SabnzbdClient`] — Usenet, `mode=` HTTP API + `apikey=` + `output=json`.
 //! - [`NzbgetClient`] — Usenet, JSON-RPC positional params + HTTP Basic.
+//! - [`SlskdClient`] / [`SlskdIndexer`] — Soulseek through slskd's HTTP API, search and
+//!   download natively (see [`slskd`]).
+//! - [`AppleMusicClient`] / [`AppleMusicIndexer`] — Apple Music: catalogue search natively,
+//!   downloads through the `applemusic-decryptor` service (see [`applemusic`]).
 //! - [`BlackholeClient`] — the *universal* client: a watch/completed folder pair
 //!   that works with **any** download client (no client API at all). See
 //!   [`blackhole`].
@@ -38,6 +42,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod applemusic;
 pub mod blackhole;
 pub mod deluge;
 pub mod error;
@@ -47,18 +52,21 @@ pub mod nzbget;
 pub mod qbittorrent;
 pub mod rtorrent;
 pub mod sabnzbd;
+pub mod slskd;
 pub mod source;
 pub mod transmission;
 
+pub use applemusic::{AppleMusicClient, AppleMusicIndexer, AppleMusicSettings};
 pub use blackhole::{BlackholeClient, BlackholeSettings};
 pub use deluge::{DelugeClient, DelugeSettings};
 pub use error::DownloadError;
 pub use http::{HttpRequest, HttpResponse, HttpTransport, RawHttpResponse, ReqwestTransport};
-pub use lifecycle::{DownloadProgress, RemovePolicy};
+pub use lifecycle::{CheckFailure, DownloadProgress, RemovePolicy};
 pub use nzbget::{NzbgetClient, NzbgetSettings};
 pub use qbittorrent::{QbittorrentClient, QbittorrentSettings};
 pub use rtorrent::{RtorrentClient, RtorrentSettings};
 pub use sabnzbd::{SabnzbdClient, SabnzbdSettings};
+pub use slskd::{SlskdApi, SlskdClient, SlskdIndexer, SlskdSettings, SlskdTarget};
 pub use source::TorrentSource;
 pub use transmission::{TransmissionClient, TransmissionSettings};
 

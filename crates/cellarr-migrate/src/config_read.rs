@@ -48,8 +48,9 @@ pub(crate) async fn read_indexers(
     kind: SourceKind,
 ) -> Result<Vec<IndexerConfig>> {
     let rows = sqlx::query(
-        "SELECT Id, Name, Implementation, Settings, Protocol, Priority, EnableRss
-         FROM Indexers ORDER BY Id ASC",
+        // `*`, not a column list: Radarr/Sonarr store `Protocol`, Lidarr derives it
+        // from the implementation and has no such column.
+        "SELECT * FROM Indexers ORDER BY Id ASC",
     )
     .fetch_all(pool)
     .await?;
@@ -58,7 +59,10 @@ pub(crate) async fn read_indexers(
         .map(|row| {
             let name: String = row.try_get("Name").unwrap_or_default();
             let implementation = opt_text(row, "Implementation").unwrap_or_default();
-            let settings = parse_settings(opt_text(row, "Settings"));
+            let settings = native_apple(
+                &implementation,
+                native_slskd(&implementation, parse_settings(opt_text(row, "Settings"))),
+            );
             let priority: i64 = row.try_get("Priority").unwrap_or(0);
             // All three capabilities, not just RSS. The source models them
             // independently, and reading one to stand for all of them silently
@@ -105,18 +109,18 @@ pub(crate) async fn read_download_clients(
     pool: &SqlitePool,
     kind: SourceKind,
 ) -> Result<Vec<DownloadClientConfig>> {
-    let rows = sqlx::query(
-        "SELECT Id, Name, Implementation, Settings, Protocol, Priority, Enable
-         FROM DownloadClients ORDER BY Id ASC",
-    )
-    .fetch_all(pool)
-    .await?;
+    let rows = sqlx::query("SELECT * FROM DownloadClients ORDER BY Id ASC")
+        .fetch_all(pool)
+        .await?;
     Ok(rows
         .iter()
         .map(|row| {
             let name: String = row.try_get("Name").unwrap_or_default();
             let implementation = opt_text(row, "Implementation").unwrap_or_default();
-            let settings = parse_settings(opt_text(row, "Settings"));
+            let settings = native_apple(
+                &implementation,
+                native_slskd(&implementation, parse_settings(opt_text(row, "Settings"))),
+            );
             let priority: i64 = row.try_get("Priority").unwrap_or(0);
             let enabled = row.try_get::<i64, _>("Enable").unwrap_or(1) != 0;
             DownloadClientConfig {
@@ -126,9 +130,12 @@ pub(crate) async fn read_download_clients(
                 protocol: protocol_of(row),
                 enabled,
                 priority: priority as i32,
-                // The app names its download category per-app; default to the
-                // source app name so cellarr keeps touching only its own grabs.
-                category: kind.app_name().to_string(),
+                // The category the source app tagged its downloads with. It is
+                // what the client's per-category save path, and any tooling
+                // around the client (cleanup jobs keyed on it), depend on, so it
+                // carries over unchanged; only a client that set none falls back
+                // to the app's name.
+                category: category_of(&settings).unwrap_or_else(|| kind.app_name().to_string()),
                 // Legacy per-client Tags are not remapped here; default to
                 // untagged (global), preserving prior behaviour.
                 // TODO(deferred): remap the source `Tags` column to migrated
@@ -151,13 +158,124 @@ fn protocol_of(row: &sqlx::sqlite::SqliteRow) -> Protocol {
             _ => Protocol::Usenet,
         };
     }
-    match row.try_get::<i64, _>("Protocol").ok() {
-        Some(1) => Protocol::Torrent,
-        _ => Protocol::Usenet,
+    if let Ok(n) = row.try_get::<i64, _>("Protocol") {
+        return if n == 1 {
+            Protocol::Torrent
+        } else {
+            Protocol::Usenet
+        };
+    }
+    // No `Protocol` column (Lidarr): it follows from what the entry is.
+    protocol_of_implementation(&opt_text(row, "Implementation").unwrap_or_default())
+}
+
+/// The protocol an indexer or download-client implementation speaks. The
+/// usenet ones are the short, well-known list; everything else (Torznab, every
+/// torrent client, torrent blackhole) is a torrent.
+fn protocol_of_implementation(implementation: &str) -> Protocol {
+    const USENET: &[&str] = &[
+        "newznab",
+        "sabnzbd",
+        "nzbget",
+        "nzbvortex",
+        "usenetblackhole",
+        "pneumatic",
+        "usenetdownloadstation",
+    ];
+    if USENET.contains(&implementation.to_ascii_lowercase().as_str()) {
+        Protocol::Usenet
+    } else {
+        Protocol::Torrent
     }
 }
 
-/// Parse the source `Settings` JSON blob, defaulting to an empty object.
+/// The download category a client's settings name (`musicCategory` in Lidarr,
+/// `tvCategory` in Sonarr, `movieCategory` in Radarr, or a plain `category`).
+fn category_of(settings: &serde_json::Value) -> Option<String> {
+    ["musicCategory", "tvCategory", "movieCategory", "category"]
+        .iter()
+        .find_map(|k| settings.get(*k).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+}
+
+/// A Tubifarry `Slskd` indexer or client row, mapped to the settings cellarr's
+/// native Soulseek kind reads (`baseUrl`, `apiKey`). The kind stays `slskd`: the
+/// same name resolves to the native client when the row has a URL and key, and to
+/// the sidecar plugin when it does not. Everything else in the row is kept.
+fn native_slskd(implementation: &str, settings: serde_json::Value) -> serde_json::Value {
+    if !matches!(
+        implementation.to_ascii_lowercase().as_str(),
+        "slskd" | "slskdclient" | "slskdindexer"
+    ) {
+        return settings;
+    }
+    let serde_json::Value::Object(mut map) = settings else {
+        return settings;
+    };
+    for (want, aliases) in [
+        ("baseUrl", ["BaseUrl", "baseURL", "url"]),
+        ("apiKey", ["ApiKey", "apikey", "api_key"]),
+    ] {
+        if !map.contains_key(want) {
+            if let Some(v) = aliases.iter().find_map(|a| map.get(*a).cloned()) {
+                map.insert(want.to_string(), v);
+            }
+        }
+    }
+    if let Some(u) = map.get("baseUrl").and_then(|v| v.as_str()) {
+        let trimmed = u.trim().trim_end_matches('/').to_string();
+        map.insert("baseUrl".to_string(), serde_json::Value::String(trimmed));
+    }
+    serde_json::Value::Object(map)
+}
+
+/// An AppleMusicarr plugin row (indexer or download client), mapped to the
+/// settings cellarr's native Apple Music kind reads. The plugin's own field names
+/// are camelCase already; this accepts a PascalCase spelling too and trims the
+/// decryptor URL. The kind stays what the plugin called itself (lowercased), so a
+/// row the native kind cannot be built from (no developer token, no decryptor
+/// URL, or `native: false`) still resolves to the sidecar plugin.
+fn native_apple(implementation: &str, settings: serde_json::Value) -> serde_json::Value {
+    if !implementation
+        .to_ascii_lowercase()
+        .starts_with("applemusicarr")
+    {
+        return settings;
+    }
+    let serde_json::Value::Object(mut map) = settings else {
+        return settings;
+    };
+    for want in [
+        "developerToken",
+        "musicUserToken",
+        "storefront",
+        "earlyReleaseLimit",
+        "searchLimit",
+        "decryptorUrl",
+        "downloadPath",
+        "preferredQuality",
+        "decryptorTimeoutMinutes",
+        "baseUrl",
+    ] {
+        if !map.contains_key(want) {
+            let pascal = format!("{}{}", want[..1].to_ascii_uppercase(), &want[1..]);
+            if let Some(v) = map.get(&pascal).cloned() {
+                map.insert(want.to_string(), v);
+            }
+        }
+    }
+    if let Some(u) = map.get("decryptorUrl").and_then(|v| v.as_str()) {
+        let trimmed = u.trim().trim_end_matches('/').to_string();
+        map.insert(
+            "decryptorUrl".to_string(),
+            serde_json::Value::String(trimmed),
+        );
+    }
+    serde_json::Value::Object(map)
+}
+
 fn parse_settings(raw: Option<String>) -> serde_json::Value {
     raw.and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()))

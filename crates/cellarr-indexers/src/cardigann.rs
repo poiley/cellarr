@@ -1278,7 +1278,10 @@ impl CardigannIndexer {
         for release in releases.iter_mut() {
             // A row with no link but a details url is one the resolver can fetch.
             if release.download_url.trim().is_empty()
-                && release.guid.as_deref().is_some_and(|g| !g.trim().is_empty())
+                && release
+                    .guid
+                    .as_deref()
+                    .is_some_and(|g| !g.trim().is_empty())
             {
                 release.download_url = cellarr_core::DEFERRED_LINK.to_string();
                 deferred += 1;
@@ -1695,6 +1698,7 @@ mod tests {
             ],
             numbering: vec![("season".into(), "3".into()), ("ep".into(), "7".into())],
             categories: vec![5000],
+            track_titles: Vec::new(),
         };
         let q = query_fields(&terms);
         assert_eq!(q.get("IMDBID").map(String::as_str), Some("tt1"));

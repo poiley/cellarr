@@ -6,7 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+plugins = ["dep:cellarr-plugins", "cellarr-plugins/wasm", "cellarr-plugins/sidecar"]
+
 [dependencies]
+cellarr-plugins = { workspace = true, optional = true }
 cellarr-core.workspace = true
 cellarr-db.workspace = true
 cellarr-decide.workspace = true
@@ -31,3 +35,4 @@ tempfile = "3"
 sqlx = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util", "macros", "rt-multi-thread"] }
 uuid = { workspace = true }
+axum = { workspace = true }

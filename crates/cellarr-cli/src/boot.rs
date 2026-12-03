@@ -37,6 +37,8 @@ const BACKUP_RETENTION: usize = 7;
 /// the server, and trigger shutdown deterministically rather than racing a signal.
 pub struct Daemon {
     listener: TcpListener,
+    /// The Lidarr-compatible listener, when `music.lidarr_port` is set.
+    lidarr_listener: Option<TcpListener>,
     state: AppState,
     addr: SocketAddr,
 }
@@ -216,6 +218,94 @@ impl Daemon {
             "subtitle provider initialized"
         );
 
+        // Plugins: load the WASM ones from the plugin directory and publish what
+        // loaded, so the *arr faces list them beside the built-in implementations.
+        #[cfg(feature = "plugins")]
+        {
+            let dir = config
+                .plugins
+                .dir
+                .clone()
+                .unwrap_or_else(|| config.data_dir.join("plugins"));
+            let (loaded, failed) = cellarr_plugins::registry::load_and_install(&dir);
+            info!(dir = %dir.display(), loaded, failed = failed.len(), "plugins loaded");
+
+            // Native Lidarr plugins, through an opt-in Lidarr sidecar.
+            if let Some(url) = config.plugins.dotnet_sidecar_url.clone() {
+                let root = config
+                    .plugins
+                    .dotnet_sidecar_root
+                    .clone()
+                    .unwrap_or_else(|| config.data_dir.join("sidecar-root"));
+                cellarr_jobs::set_staging_roots(vec![root.clone()]);
+                let sidecar = std::sync::Arc::new(cellarr_plugins::sidecar::Sidecar::new(
+                    cellarr_plugins::sidecar::SidecarConfig {
+                        url,
+                        api_key: config
+                            .plugins
+                            .dotnet_sidecar_key
+                            .clone()
+                            .unwrap_or_default(),
+                        root_folder: root.to_string_lossy().to_string(),
+                        expose_builtins: config.plugins.dotnet_sidecar_expose_builtins,
+                    },
+                ));
+                // Discovery only reads the sidecar's schemas. Searching or
+                // grabbing through it writes to it (its settings, a root folder,
+                // mirrored indexers and artists), and its root folder may live
+                // outside the data dir, so a shadow reads the catalog and
+                // leaves the bridge uninstalled: an indexer or client that
+                // needs the sidecar fails instead of touching it.
+                if config.shadow {
+                    info!("shadow mode: plugin sidecar read for its catalog only");
+                } else {
+                    let _ = std::fs::create_dir_all(&root);
+                    cellarr_plugins::sidecar::install(Some(std::sync::Arc::clone(&sidecar)));
+                }
+                cellarr_plugins::sidecar::spawn_discovery(sidecar);
+            }
+        }
+
+        // The MusicBrainz-backed music catalogue, shared by the pipeline handler
+        // (background refresh/track fill) and the Lidarr face (add/lookup). One
+        // instance, so MusicBrainz's one-request-a-second limit is honoured across
+        // both. It needs no key and does nothing until music is used.
+        let musicbrainz = match config.music.musicbrainz_url.as_deref() {
+            Some(url) => cellarr_meta::MusicBrainzSource::with_base_url(
+                cellarr_meta::ReqwestFetcher::new("musicbrainz"),
+                url,
+            ),
+            None => cellarr_meta::MusicBrainzSource::new(cellarr_meta::ReqwestFetcher::new(
+                "musicbrainz",
+            )),
+        };
+        let music: std::sync::Arc<dyn cellarr_jobs::music_sync::MusicCatalogue> = if config
+            .music
+            .metadata_source
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("musicbrainz"))
+        {
+            std::sync::Arc::new(cellarr_jobs::music_sync::MusicSync::new(
+                db.clone(),
+                musicbrainz,
+            ))
+        } else {
+            let lidarr_meta = match config.music.lidarr_metadata_url.as_deref() {
+                Some(url) => cellarr_meta::LidarrMetaSource::with_base_url(
+                    cellarr_meta::ReqwestFetcher::new("lidarr-metadata"),
+                    url,
+                ),
+                None => cellarr_meta::LidarrMetaSource::new(cellarr_meta::ReqwestFetcher::new(
+                    "lidarr-metadata",
+                )),
+            };
+            std::sync::Arc::new(cellarr_jobs::music_sync::MusicSync::new(
+                db.clone(),
+                cellarr_meta::FallbackMeta::new(lidarr_meta, musicbrainz),
+            ))
+        };
+        let handler_music = std::sync::Arc::clone(&music);
+
         let state = AppState::new_with_handler(db, auth, move |events| {
             let env = crate::pipeline::LivePipelineEnv::new(handler_db.clone());
             // Attach the scene-mapping provider so a fired job's Identify stage
@@ -230,13 +320,15 @@ impl Daemon {
             .with_resolver(handler_resolver)
             .with_auto_onboard(handler_metadata, auto_onboard, auto_onboard_limit)
             .with_max_active_downloads(max_active_downloads)
-            .with_upgrade_search(upgrade_search_limit);
+            .with_upgrade_search(upgrade_search_limit)
+            .with_music(handler_music);
             if let Some(provider) = handler_subtitles {
                 handler = handler.with_subtitles(provider, subtitle_languages);
             }
             std::sync::Arc::new(handler)
         })
         .with_metadata(metadata)
+        .with_music(music)
         .with_release_search(release_search);
         let release_grab = std::sync::Arc::new(
             crate::pipeline::LiveReleaseGrab::new(grab_db, grab_registry, state.events.clone())
@@ -253,7 +345,9 @@ impl Daemon {
             state.db.clone(),
             std::sync::Arc::clone(&registry),
         ));
-        let state = state.with_manual_import(manual_import);
+        let state = state
+            .with_manual_import(manual_import)
+            .with_read_only(config.shadow);
 
         // The import-list sync seam (POST /api/v3/importlist/{id}/sync + the
         // ImportListSync command) runs the safeguarded fetch+add over the live
@@ -298,15 +392,32 @@ impl Daemon {
         let backup_engine =
             cellarr_api::BackupEngine::new(config.backup_dir(), state.db.clone(), db_path.clone())
                 .with_artwork_dir(artwork_dir.clone());
-        let state = state.with_backup(backup_engine);
+        // A shadow is a throwaway copy of Lidarr's catalog (rebuilt by `migrate`), so
+        // it takes no backups: the daily VACUUM INTO + integrity_check of a multi-GB
+        // database OOMKilled the shadow pod, and the copies would fill its volume.
+        let state = if config.shadow {
+            info!("shadow mode: no scheduled backups");
+            state
+        } else {
+            state.with_backup(backup_engine)
+        };
 
         // The on-disk log-file reader, bound to the rolling appender's directory
         // (`<data_dir>/logs`), powering the `/api/v3/log/file` surface.
         let log_files = cellarr_api::LogFiles::new(config.log_dir());
         let state = state.with_log_files(log_files);
 
+        // The profiles a fresh Lidarr ships with, so music clients find the ids they expect.
+        cellarr_api::lidarr::defaults::ensure(&state)
+            .await
+            .map_err(|e| anyhow::anyhow!("creating the default music profiles: {e}"))?;
+
         // Register the recurring maintenance jobs the daemon runs unattended.
-        register_recurring(&state).await?;
+        if config.shadow {
+            info!("shadow mode: read-only, no scheduled jobs");
+        } else {
+            register_recurring(&state).await?;
+        }
 
         // 4. Bind the API listener.
         let bind_addr = SocketAddr::new(config.api.bind, config.api.port);
@@ -318,8 +429,23 @@ impl Daemon {
             .context("reading bound listener address")?;
         info!(%addr, "API listener bound");
 
+        // 5. The Lidarr-compatible listener, when asked for.
+        let lidarr_listener = match config.music.lidarr_port {
+            Some(port) => {
+                let bind = config.music.lidarr_bind.unwrap_or(config.api.bind);
+                let addr = SocketAddr::new(bind, port);
+                let l = TcpListener::bind(addr)
+                    .await
+                    .with_context(|| format!("binding Lidarr-compatible listener on {addr}"))?;
+                info!(%addr, "Lidarr-compatible listener bound");
+                Some(l)
+            }
+            None => None,
+        };
+
         Ok(Self {
             listener,
+            lidarr_listener,
             state,
             addr,
         })
@@ -349,7 +475,10 @@ impl Daemon {
         F: std::future::Future<Output = ()> + Send + 'static,
     {
         let Daemon {
-            listener, state, ..
+            listener,
+            lidarr_listener,
+            state,
+            ..
         } = self;
 
         // Start the scheduler tick loop on its own task; a shutdown handle lets us
@@ -414,8 +543,27 @@ impl Daemon {
         // pool is shared, so closing it here closes it everywhere.
         let db = state.db.clone();
 
+        // The Lidarr-compatible listener runs beside the main one and stops with it.
+        let (lidarr_stop_tx, lidarr_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let lidarr_task = lidarr_listener.map(|l| {
+            let lidarr_state = state.clone();
+            tokio::spawn(async move {
+                let stop = async move {
+                    let _ = lidarr_stop_rx.await;
+                };
+                if let Err(e) = cellarr_api::serve_lidarr_with_shutdown(l, lidarr_state, stop).await
+                {
+                    warn!(error = %e, "Lidarr-compatible listener failed");
+                }
+            })
+        });
+
         // Serve with axum's graceful-shutdown hook driven by the caller's signal.
         let serve_result = cellarr_api::serve_with_shutdown(listener, state, shutdown).await;
+        let _ = lidarr_stop_tx.send(());
+        if let Some(task) = lidarr_task {
+            let _ = task.await;
+        }
 
         // --- Graceful shutdown ------------------------------------------------
         // Stop ticking new jobs; in-flight ones (run sequentially within a tick)
@@ -456,6 +604,12 @@ async fn register_recurring(state: &AppState) -> Result<()> {
         .add_cron(JobKind::MissingItemSearch, "@daily", RetryPolicy::default())
         .await
         .context("registering MissingItemSearch")?;
+    // The slow background music sync: refresh stale artists and fetch missing track
+    // lists a few at a time. Inert (a no-op success) when no music is configured.
+    scheduler
+        .add_cron(JobKind::FillTracks, "*/10 * * * *", RetryPolicy::default())
+        .await
+        .context("registering FillTracks")?;
     scheduler
         .add_cron(JobKind::DiskSpaceCheck, "@hourly", RetryPolicy::default())
         .await
@@ -483,7 +637,8 @@ async fn register_recurring(state: &AppState) -> Result<()> {
         .add_cron(JobKind::PruneDecisionLog, "@daily", RetryPolicy::default())
         .await
         .context("registering PruneDecisionLog")?;
-    // Reconcile in-flight grabs against the download client every few minutes:
+    // Reconcile in-flight grabs against the download client every minute (the cadence
+    // Lidarr checks for finished downloads at, so an import is never minutes late):
     // mark redundant grabs (content already imported by another grab) terminal and
     // clean genuinely-dead downloads (failed / gone from the client). Without it a
     // grab whose run ended early lingers forever as "downloading"/"importing" and a
@@ -492,7 +647,7 @@ async fn register_recurring(state: &AppState) -> Result<()> {
     scheduler
         .add_cron(
             JobKind::ReconcileDownloads,
-            "*/5 * * * *",
+            "*/1 * * * *",
             RetryPolicy::default(),
         )
         .await

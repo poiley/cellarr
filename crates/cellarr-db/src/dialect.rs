@@ -16,22 +16,22 @@
 //! Everything engine-specific in the crate keys off the aliases and [`pq`] here,
 //! so the repositories read as one backend-agnostic implementation.
 
-/// The compiled connection pool type.
-#[cfg(not(feature = "postgres"))]
-pub use sqlx::SqlitePool as DbPool;
-/// The compiled row type rows decode from.
-#[cfg(not(feature = "postgres"))]
-pub use sqlx::sqlite::SqliteRow as DbRow;
 /// The compiled single-connection type the writer-actor drives.
 #[cfg(not(feature = "postgres"))]
 pub use sqlx::sqlite::SqliteConnection as DbConnection;
+/// The compiled row type rows decode from.
+#[cfg(not(feature = "postgres"))]
+pub use sqlx::sqlite::SqliteRow as DbRow;
+/// The compiled connection pool type.
+#[cfg(not(feature = "postgres"))]
+pub use sqlx::SqlitePool as DbPool;
 
 #[cfg(feature = "postgres")]
-pub use sqlx::PgPool as DbPool;
+pub use sqlx::postgres::PgConnection as DbConnection;
 #[cfg(feature = "postgres")]
 pub use sqlx::postgres::PgRow as DbRow;
 #[cfg(feature = "postgres")]
-pub use sqlx::postgres::PgConnection as DbConnection;
+pub use sqlx::PgPool as DbPool;
 
 /// Translate a SQL string authored in SQLite's `?N` positional-parameter style
 /// into the compiled backend's placeholder dialect.
@@ -40,8 +40,9 @@ pub use sqlx::postgres::PgConnection as DbConnection;
 /// unchanged, so the long-proven SQLite statements are byte-for-byte what they
 /// were. Under Postgres it rewrites each `?N` token to `$N` (Postgres's
 /// positional style). The rewrite is purely lexical and only touches
-/// `?`-followed-by-digits sequences; no query in the crate reuses a numbered
-/// bind, so a straight token swap preserves bind order on both engines.
+/// `?`-followed-by-digits sequences, so a straight token swap preserves bind
+/// numbering on both engines — including a number used more than once, which
+/// both bind to the same value.
 ///
 /// Call sites uniformly pass `&pq("…")`: under SQLite that is `&&str` (deref-
 /// coerced to `&str`), under Postgres `&String` — both satisfy

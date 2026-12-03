@@ -110,6 +110,16 @@ pub trait PipelineEnv: Send + Sync {
         &self,
         content: &ContentRef,
     ) -> Result<Option<(Self::Indexer, Self::Client, RunnerConfig)>, String>;
+
+    /// Like [`resolve`](Self::resolve), for a job that never grabs (the library
+    /// rescan): a download client that cannot be built must not stop it. The
+    /// default is `resolve`.
+    async fn resolve_for_rescan(
+        &self,
+        content: &ContentRef,
+    ) -> Result<Option<(Self::Indexer, Self::Client, RunnerConfig)>, String> {
+        self.resolve(content).await
+    }
 }
 
 /// The [`JobHandler`] the daemon injects: drives the real pipeline on every fired
@@ -156,6 +166,9 @@ pub struct LivePipelineHandler<E: PipelineEnv> {
     subtitles: Option<Arc<dyn cellarr_subtitles::SubtitleProvider>>,
     /// Wanted subtitle languages (ISO-639-1). Empty → nothing to fetch.
     subtitle_languages: Vec<String>,
+    /// The music catalogue (MusicBrainz sync), driving `RefreshArtist` and the
+    /// background track fill. `None` leaves those jobs inert.
+    music: Option<Arc<dyn cellarr_jobs::music_sync::MusicCatalogue>>,
 }
 
 impl<E: PipelineEnv> LivePipelineHandler<E> {
@@ -177,6 +190,105 @@ impl<E: PipelineEnv> LivePipelineHandler<E> {
             upgrade_search_limit: None,
             subtitles: None,
             subtitle_languages: Vec::new(),
+            music: None,
+        }
+    }
+
+    /// Attach the music catalogue.
+    #[must_use]
+    pub fn with_music(mut self, music: Arc<dyn cellarr_jobs::music_sync::MusicCatalogue>) -> Self {
+        self.music = Some(music);
+        self
+    }
+
+    /// `RefreshArtist`: re-read one artist's albums from MusicBrainz.
+    async fn refresh_artist(&self, content_id: &str) -> JobResult {
+        use cellarr_jobs::music_sync::CatalogueError;
+        let Some(music) = self.music.as_ref() else {
+            return JobResult::Success;
+        };
+        let Ok(uuid) = content_id.parse::<uuid::Uuid>() else {
+            return JobResult::Permanent {
+                detail: format!("refresh artist: bad id {content_id}"),
+            };
+        };
+        match music
+            .refresh_artist(cellarr_core::ContentId::from_uuid(uuid))
+            .await
+        {
+            Ok(report) => {
+                if !report.new_albums.is_empty() {
+                    tracing::info!(
+                        artist = content_id,
+                        new_albums = report.new_albums.len(),
+                        "artist refreshed; new albums found"
+                    );
+                }
+                JobResult::Success
+            }
+            Err(CatalogueError::NotFound(detail)) => JobResult::Permanent { detail },
+            Err(e) => JobResult::Retryable {
+                detail: e.to_string(),
+            },
+        }
+    }
+
+    /// `FillTracks`: the slow background music sync. Re-reads the artists that
+    /// have gone longest without a refresh, then fetches the track list of albums
+    /// that have none, a few of each per run. MusicBrainz allows one request a
+    /// second, so a large library fills in over hours rather than in a burst, and
+    /// nothing here is needed for the library to work in the meantime.
+    async fn fill_music(&self) -> JobResult {
+        const ARTISTS_PER_RUN: usize = 3;
+        const ALBUMS_PER_RUN: usize = 12;
+        const REFRESH_AFTER_HOURS: i64 = 24;
+        let Some(music) = self.music.as_ref() else {
+            return JobResult::Success;
+        };
+        let repo = self.db.music();
+        let cutoff = time::OffsetDateTime::now_utc() - time::Duration::hours(REFRESH_AFTER_HOURS);
+        let Ok(cutoff) = cutoff.format(&time::format_description::well_known::Rfc3339) else {
+            return JobResult::Success;
+        };
+        match repo.artists_due_for_refresh(&cutoff, ARTISTS_PER_RUN).await {
+            Ok(due) => {
+                for artist in due {
+                    if let Err(e) = music.refresh_artist(artist.content_id).await {
+                        // A failure is logged and the artist stays due; the next
+                        // run tries again, and one bad artist never blocks the rest.
+                        tracing::warn!(artist = artist.id, error = %e, "artist refresh failed");
+                        // Back off for the whole run if MusicBrainz is struggling.
+                        if matches!(e, cellarr_jobs::music_sync::CatalogueError::Metadata(_)) {
+                            return JobResult::Retryable {
+                                detail: e.to_string(),
+                            };
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                return JobResult::Retryable {
+                    detail: e.to_string(),
+                }
+            }
+        }
+        match repo.albums_without_tracks(ALBUMS_PER_RUN).await {
+            Ok(albums) => {
+                for album in albums {
+                    if let Err(e) = music.ensure_tracks(album.content_id).await {
+                        tracing::warn!(album = album.id, error = %e, "track fetch failed");
+                        if matches!(e, cellarr_jobs::music_sync::CatalogueError::Metadata(_)) {
+                            return JobResult::Retryable {
+                                detail: e.to_string(),
+                            };
+                        }
+                    }
+                }
+                JobResult::Success
+            }
+            Err(e) => JobResult::Retryable {
+                detail: e.to_string(),
+            },
         }
     }
 
@@ -275,6 +387,10 @@ impl<E: PipelineEnv> LivePipelineHandler<E> {
         // doing TV before a large movie library makes a freshly-added show's
         // episodes appear promptly instead of waiting behind a full movie
         // re-resolve. `false` (is TV) sorts ahead of `true`.
+        // Music is not resolved here: its identity comes from MusicBrainz through the
+        // music catalogue (`RefreshArtist`/`FillTracks`), and walking a music library
+        // would load every track of every album (a million nodes) to resolve none.
+        libraries.retain(|l| l.media_type != MediaType::Music);
         libraries.sort_by_key(|l| l.media_type != MediaType::Tv);
         let content = self.db.content();
         // Throttle: only the least-recently-refreshed batch of series is re-resolved
@@ -661,10 +777,7 @@ impl<E: PipelineEnv> LivePipelineHandler<E> {
     /// download the client reports complete, so the row means the bytes are on disk.
     /// A load failure falls back to counting everything, which is the conservative
     /// direction — it throttles rather than floods.
-    async fn active_download_count(
-        &self,
-        in_flight_grabs: usize,
-    ) -> usize {
+    async fn active_download_count(&self, in_flight_grabs: usize) -> usize {
         match self.db.grabs().awaiting_import().await {
             Ok(finished) => in_flight_grabs.saturating_sub(finished.len()),
             Err(e) => {
@@ -832,7 +945,7 @@ impl<E: PipelineEnv> LivePipelineHandler<E> {
                     //
                     // Backing these off only delays the retry — the curve caps at
                     // a day, so a release that does appear is still picked up.
-                    if !run.grabbed {
+                    if run.searched && !run.grabbed {
                         fruitless.insert(node.id);
                     }
                 }
@@ -963,7 +1076,7 @@ impl<E: PipelineEnv> LivePipelineHandler<E> {
                     continue;
                 }
             };
-            let resolved = match self.env.resolve(&probe).await {
+            let resolved = match self.env.resolve_for_rescan(&probe).await {
                 Ok(r) => r,
                 Err(detail) => {
                     tracing::warn!(library = %library.id, error = %detail, "rescan: env resolve failed; skipping");
@@ -1025,9 +1138,15 @@ impl<E: PipelineEnv> LivePipelineHandler<E> {
                         // Bound the batch (and thus the walk cost + onboard write
                         // burst) to `ONBOARD_BATCH_CAP` so a huge library drains gently
                         // over many passes rather than crushing the database in one.
-                        let batch = remaining.map_or(ONBOARD_BATCH_CAP, |r| r.min(ONBOARD_BATCH_CAP));
+                        let batch =
+                            remaining.map_or(ONBOARD_BATCH_CAP, |r| r.min(ONBOARD_BATCH_CAP));
                         match runner
-                            .scan_manual_import(Some(&config.library_root), Some(batch), false, false)
+                            .scan_manual_import(
+                                Some(&config.library_root),
+                                Some(batch),
+                                false,
+                                false,
+                            )
                             .await
                         {
                             Ok(candidates) => {
@@ -1377,11 +1496,19 @@ impl<E: PipelineEnv> LivePipelineHandler<E> {
             };
             if satisfied {
                 if let Some(dl) = g.download_id.as_deref() {
-                    if let Ok(Some((_, client, _))) = self.env.resolve(&g.request.content_ref).await
-                    {
-                        let _ =
-                            tokio::time::timeout(RECONCILE_POLL_TIMEOUT, client.remove(dl, true))
-                                .await; // best-effort: drop the duplicate
+                    // A redundant torrent stays in the client (it may be seeding,
+                    // and its data may be hardlinked into the library); only a
+                    // Usenet duplicate is removed.
+                    if g.request.release.protocol == cellarr_core::Protocol::Usenet {
+                        if let Ok(Some((_, client, _))) =
+                            self.env.resolve(&g.request.content_ref).await
+                        {
+                            let _ = tokio::time::timeout(
+                                RECONCILE_POLL_TIMEOUT,
+                                client.remove(dl, true),
+                            )
+                            .await; // best-effort: drop the duplicate
+                        }
                     }
                 }
                 if let Err(e) = self.db.grabs().set_status(g.id, GrabStatus::Imported).await {
@@ -1421,6 +1548,30 @@ impl<E: PipelineEnv> LivePipelineHandler<E> {
                     continue;
                 }
             };
+            // A client can sit at 100% "downloading" with its files already on disk
+            // (a sidecar that finished but never staged the download). When it
+            // reports a content path and that path holds files, treat the download
+            // as completed so it is imported rather than reaped as a stall.
+            let status_poll = match status_poll {
+                Ok(mut st)
+                    if matches!(st.state, DownloadState::Downloading)
+                        && st.progress >= COMPLETE_PROGRESS =>
+                {
+                    if let Some(reported) = st.content_path.as_deref() {
+                        let mapped = cellarr_core::apply_remote_path_mappings(
+                            &config.remote_path_mappings,
+                            &config.client_host,
+                            reported,
+                        );
+                        if path_holds_files(std::path::Path::new(&mapped)).await {
+                            tracing::info!(grab = %g.id, path = %mapped, "reconcile-downloads: download at 100% with files on disk; treating as completed");
+                            st.state = DownloadState::Completed;
+                        }
+                    }
+                    Ok(st)
+                }
+                other => other,
+            };
             match status_poll {
                 // Hard failure on the client: dead → blocklist + remove.
                 Ok(status) if matches!(status.state, DownloadState::Failed) => {
@@ -1438,9 +1589,17 @@ impl<E: PipelineEnv> LivePipelineHandler<E> {
                 // held/failed import, leave the grab for a human (never blocklist a
                 // download whose bytes are on disk).
                 Ok(status) if matches!(status.state, DownloadState::Completed) => {
-                    let Some(path) = status.content_path.as_deref() else {
+                    let Some(reported) = status.content_path.as_deref() else {
                         continue; // completed but no importable path yet — leave
                     };
+                    // The client reports the path from its side; rewrite it to
+                    // where cellarr sees it, as the inline import does.
+                    let mapped = cellarr_core::apply_remote_path_mappings(
+                        &config.remote_path_mappings,
+                        &config.client_host,
+                        reported,
+                    );
+                    let path = mapped.as_str();
                     // A download whose import keeps failing is retried on an
                     // exponential backoff rather than on every cycle. Three grabs
                     // that could never import once turned this sweep into 639
@@ -1450,9 +1609,7 @@ impl<E: PipelineEnv> LivePipelineHandler<E> {
                     // download whose bytes are on disk is left for a human and never
                     // abandoned, and a cap would abandon a good one whose import hit
                     // a transient (a database blip lasting hours burns any cap).
-                    if let Ok(Some((attempts, last))) =
-                        self.db.grabs().import_attempt(g.id).await
-                    {
+                    if let Ok(Some((attempts, last))) = self.db.grabs().import_attempt(g.id).await {
                         let wait = import_retry_backoff(attempts);
                         let due = last + wait;
                         if time::OffsetDateTime::now_utc() < due {
@@ -1483,11 +1640,20 @@ impl<E: PipelineEnv> LivePipelineHandler<E> {
                                     path: dest.clone(),
                                 });
                             }
-                            let _ = tokio::time::timeout(
-                                RECONCILE_POLL_TIMEOUT,
-                                client.remove(dl, true),
-                            )
-                            .await; // best-effort
+                            // A torrent is left in the client after import, as
+                            // Lidarr leaves it: the files were hardlinked or copied,
+                            // so the torrent keeps seeding, and when to stop (ratio,
+                            // a private tracker's minimum seed time) is the client's
+                            // and the operator's call. Removing it here would break
+                            // hit-and-run rules on private trackers. Usenet does not
+                            // seed, so its finished download goes.
+                            if g.request.release.protocol == cellarr_core::Protocol::Usenet {
+                                let _ = tokio::time::timeout(
+                                    RECONCILE_POLL_TIMEOUT,
+                                    client.remove(dl, true),
+                                )
+                                .await; // best-effort
+                            }
                             let _ = self.db.grabs().clear_download_progress(g.id).await;
                             let _ = self.db.grabs().clear_import_attempts(g.id).await;
                             cleaned += 1;
@@ -1520,11 +1686,18 @@ impl<E: PipelineEnv> LivePipelineHandler<E> {
                                         content_id: cid.to_string(),
                                         path: dest,
                                     });
-                                    let _ = tokio::time::timeout(
-                                        RECONCILE_POLL_TIMEOUT,
-                                        client.remove(dl, true),
-                                    )
-                                    .await; // drop the duplicate
+                                    // A duplicate download is dropped, but a
+                                    // torrent only from the client's list: its
+                                    // data stays, since it may still be seeding.
+                                    let delete_data = g.request.release.protocol
+                                        == cellarr_core::Protocol::Usenet;
+                                    if delete_data {
+                                        let _ = tokio::time::timeout(
+                                            RECONCILE_POLL_TIMEOUT,
+                                            client.remove(dl, true),
+                                        )
+                                        .await; // drop the duplicate
+                                    }
                                     match self
                                         .db
                                         .grabs()
@@ -1606,7 +1779,11 @@ impl<E: PipelineEnv> LivePipelineHandler<E> {
                             false
                         }
                     };
-                    let dead_stall = status.peers == Some(0) && age > STALL_MIN_AGE;
+                    // A download at 100% is not a stalled transfer: its bytes may be
+                    // on disk (just not reported to us), so it is never reaped here.
+                    let at_full = status.progress >= COMPLETE_PROGRESS;
+                    let stalled_no_progress = stalled_no_progress && !at_full;
+                    let dead_stall = status.peers == Some(0) && age > STALL_MIN_AGE && !at_full;
                     if stalled_no_progress || dead_stall {
                         let reason = if stalled_no_progress {
                             "download made no progress within the stall window".to_string()
@@ -1660,14 +1837,18 @@ impl<E: PipelineEnv> LivePipelineHandler<E> {
         // the user may have unmonitored it). Best-effort: a failure is logged and the
         // sweep still succeeds — the daily MissingItemSearch remains the backstop.
         if !to_reacquire.is_empty() {
-            let missing: std::collections::HashSet<cellarr_core::ContentId> =
-                match self.db.content().monitored_missing().await {
-                    Ok(nodes) => nodes.into_iter().map(|n| n.id).collect(),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "reconcile-downloads: monitored-missing load failed; skipping re-acquire");
-                        std::collections::HashSet::new()
-                    }
-                };
+            let missing: std::collections::HashSet<cellarr_core::ContentId> = match self
+                .db
+                .content()
+                .monitored_missing()
+                .await
+            {
+                Ok(nodes) => nodes.into_iter().map(|n| n.id).collect(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "reconcile-downloads: monitored-missing load failed; skipping re-acquire");
+                    std::collections::HashSet::new()
+                }
+            };
             for content in to_reacquire {
                 if !missing.contains(&content.id) {
                     continue; // satisfied or unmonitored since — nothing to re-acquire.
@@ -1726,10 +1907,10 @@ impl<E: PipelineEnv> LivePipelineHandler<E> {
 
 /// The native external id `(scheme, value)` of a lookup candidate — tvdb for TV,
 /// tmdb for movies, then imdb. `None` when the candidate carries no id.
-fn native_external_id<'a>(
-    candidate: &'a cellarr_api::LookupCandidate,
+fn native_external_id(
+    candidate: &cellarr_api::LookupCandidate,
     media_type: MediaType,
-) -> Option<(&'static str, &'a str)> {
+) -> Option<(&'static str, &str)> {
     if media_type == MediaType::Tv {
         if let Some(v) = candidate.external_id("tvdb") {
             return Some(("tvdb", v));
@@ -1982,18 +2163,18 @@ impl<E: PipelineEnv> JobHandler for LivePipelineHandler<E> {
             // Sweep every file for missing wanted-language subtitles, and the
             // on-demand single-node variant behind the UI "Search subtitles" button.
             JobKind::SubtitleScan => self.run_subtitle_scan().await,
-            JobKind::SubtitleSearch { content_id } => {
-                match self.one_node(content_id).await {
-                    Ok(Some(node)) => {
-                        self.fetch_subtitles_for_node(&node).await;
-                        JobResult::Success
-                    }
-                    Ok(None) => JobResult::Permanent {
-                        detail: format!("subtitle search: content {content_id} not found"),
-                    },
-                    Err(detail) => JobResult::Permanent { detail },
+            JobKind::SubtitleSearch { content_id } => match self.one_node(content_id).await {
+                Ok(Some(node)) => {
+                    self.fetch_subtitles_for_node(&node).await;
+                    JobResult::Success
                 }
-            }
+                Ok(None) => JobResult::Permanent {
+                    detail: format!("subtitle search: content {content_id} not found"),
+                },
+                Err(detail) => JobResult::Permanent { detail },
+            },
+            JobKind::RefreshArtist { content_id } => self.refresh_artist(content_id).await,
+            JobKind::FillTracks => self.fill_music().await,
             // Not pipeline work: a benign success so the scheduler keeps its cadence.
             JobKind::DiskSpaceCheck => JobResult::Success,
         }
@@ -2014,6 +2195,8 @@ fn command_label(kind: &JobKind) -> &'static str {
         JobKind::ManualSearch { .. } => "ManualSearch",
         JobKind::SubtitleScan => "SubtitleScan",
         JobKind::SubtitleSearch { .. } => "SubtitleSearch",
+        JobKind::RefreshArtist { .. } => "RefreshArtist",
+        JobKind::FillTracks => "FillTracks",
     }
 }
 
@@ -2034,7 +2217,13 @@ fn pick_best_subtitle<'a>(
 /// Derive the sidecar path a subtitle is written to, beside the media file:
 /// `Movie (2019).mkv` → `Movie (2019).en.srt` (with `.forced`/`.hi` modifiers for
 /// the accessibility variants), the convention media players auto-detect.
-fn subtitle_sidecar_path(media_path: &str, lang: &str, forced: bool, hi: bool, format: &str) -> String {
+fn subtitle_sidecar_path(
+    media_path: &str,
+    lang: &str,
+    forced: bool,
+    hi: bool,
+    format: &str,
+) -> String {
     let p = std::path::Path::new(media_path);
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("subtitle");
     let mut name = format!("{stem}.{lang}");
@@ -2111,6 +2300,33 @@ const NO_PROGRESS_STALL: time::Duration = time::Duration::hours(3);
 
 /// The smallest progress increase counted as real forward movement (guards against
 /// float jitter in a client's reported fraction).
+/// Progress at or above this counts as fully downloaded.
+const COMPLETE_PROGRESS: f32 = 0.999;
+
+/// True when `path` is a file, or a directory containing at least one file.
+async fn path_holds_files(path: &std::path::Path) -> bool {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        fn walk(p: &std::path::Path, depth: u32) -> bool {
+            let Ok(md) = std::fs::metadata(p) else {
+                return false;
+            };
+            if md.is_file() {
+                return true;
+            }
+            if depth == 0 {
+                return false;
+            }
+            std::fs::read_dir(p)
+                .map(|rd| rd.flatten().any(|e| walk(&e.path(), depth - 1)))
+                .unwrap_or(false)
+        }
+        walk(&path, 4)
+    })
+    .await
+    .unwrap_or(false)
+}
+
 const PROGRESS_EPSILON: f64 = 0.001;
 
 /// How long to wait for a single download-client status poll in the reconcile
@@ -2258,6 +2474,17 @@ impl LivePipelineEnv {
         &self,
         content_tags: &[u32],
     ) -> Result<Option<(ConfiguredDownloadClient, String)>, String> {
+        self.resolve_client_with(content_tags, false).await
+    }
+
+    /// [`resolve_client`](Self::resolve_client); with `lenient`, eligible clients
+    /// that all fail to build yield an unavailable stand-in (logged) instead of an
+    /// error, for jobs that never grab.
+    async fn resolve_client_with(
+        &self,
+        content_tags: &[u32],
+        lenient: bool,
+    ) -> Result<Option<(ConfiguredDownloadClient, String)>, String> {
         let mut clients = self
             .db
             .config()
@@ -2269,8 +2496,14 @@ impl LivePipelineEnv {
         let Some(config) = clients.first() else {
             return Ok(None);
         };
-        let client = ConfiguredDownloadClient::from_config(config)
-            .map_err(|e| format!("building download client '{}': {e}", config.name))?;
+        // Every eligible client is built so each release can be handed to the one
+        // that fits it; the run's category is the top-priority client's.
+        let client = if lenient {
+            ConfiguredDownloadClient::routed_or_unavailable(&clients)
+        } else {
+            ConfiguredDownloadClient::routed(&clients)
+                .map_err(|e| format!("building download client '{}': {e}", config.name))?
+        };
         Ok(Some((client, config.category.clone())))
     }
 
@@ -2356,16 +2589,42 @@ impl LivePipelineEnv {
         let Some(library) = library else {
             return Ok(None);
         };
-        let Some(library_root) = library.root_folders.first().cloned() else {
+        // A music album is graded by its artist's own quality profile and lands under
+        // the root folder its artist lives in; every other node uses the library's
+        // first root and default profile.
+        let artist = if content.media_type == MediaType::Music {
+            self.db
+                .music()
+                .artist_of_album(content.id)
+                .await
+                .map_err(|e| format!("loading artist failed: {e}"))?
+        } else {
+            None
+        };
+        let library_root = artist
+            .as_ref()
+            .and_then(|a| {
+                library
+                    .root_folders
+                    .iter()
+                    .find(|r| !r.is_empty() && a.path.starts_with(r.as_str()))
+                    .cloned()
+            })
+            .or_else(|| library.root_folders.first().cloned());
+        let Some(library_root) = library_root else {
             // A library with no root folder cannot import; surfaced as not-ready
             // rather than picking an arbitrary path.
             return Ok(None);
         };
+        let profile_id = artist
+            .as_ref()
+            .and_then(|a| a.quality_profile_id)
+            .unwrap_or(library.default_quality_profile);
 
         let profile = self
             .db
             .profiles()
-            .get_profile(library.default_quality_profile)
+            .get_profile(profile_id)
             .await
             .map_err(|e| format!("loading quality profile failed: {e}"))?;
         let Some(profile) = profile else {
@@ -2514,9 +2773,28 @@ impl PipelineEnv for LivePipelineEnv {
         &self,
         content: &ContentRef,
     ) -> Result<Option<(Self::Indexer, Self::Client, RunnerConfig)>, String> {
+        self.resolve_with(content, false).await
+    }
+
+    async fn resolve_for_rescan(
+        &self,
+        content: &ContentRef,
+    ) -> Result<Option<(Self::Indexer, Self::Client, RunnerConfig)>, String> {
+        self.resolve_with(content, true).await
+    }
+}
+
+impl LivePipelineEnv {
+    async fn resolve_with(
+        &self,
+        content: &ContentRef,
+        lenient: bool,
+    ) -> Result<Option<(DbIndexerSet, ConfiguredDownloadClient, RunnerConfig)>, String> {
         // The node's tag ids scope which download client / indexers apply.
         let (content_tag_ids, _) = self.content_tags(content).await?;
-        let Some((client, client_category)) = self.resolve_client(&content_tag_ids).await? else {
+        let Some((client, client_category)) =
+            self.resolve_client_with(&content_tag_ids, lenient).await?
+        else {
             return Ok(None);
         };
         let Some(config) = self.resolve_config(content, client_category).await? else {
@@ -3015,6 +3293,390 @@ impl cellarr_api::manual_import::ManualImport for LiveManualImport {
             .await
             .map_err(|e| format!("manual import failed: {e}"))?;
         Ok(ManualImportCommitOutcome::Committed { imported, errors })
+    }
+
+    async fn scan_music(
+        &self,
+        req: cellarr_api::manual_import::MusicScanRequest,
+    ) -> Result<Vec<cellarr_api::manual_import::MusicCandidate>, String> {
+        use cellarr_api::manual_import::MusicCandidate;
+        let (folder, grab) = self
+            .music_folder(req.folder.as_deref(), req.download_id.as_deref())
+            .await?;
+        let sources =
+            cellarr_jobs::music_import::collect_audio_sources(std::path::Path::new(&folder))
+                .map_err(|e| format!("cannot read {folder}: {e}"))?;
+        let music = self.db.music();
+
+        // Which album each file belongs to: the grab's, when the files are a
+        // tracked download; otherwise the album their tags name.
+        let mut groups: std::collections::BTreeMap<
+            Option<cellarr_core::ContentId>,
+            Vec<std::path::PathBuf>,
+        > = std::collections::BTreeMap::new();
+        for path in &sources {
+            let album = match &grab {
+                Some(g) => Some(g.request.content_ref.id),
+                None => {
+                    let tags = cellarr_fs::read_audio_tags(path);
+                    let artist = tags
+                        .as_ref()
+                        .and_then(|t| t.album_artist.clone().or_else(|| t.artist.clone()));
+                    let title = tags.as_ref().and_then(|t| t.album.clone());
+                    match (artist, title) {
+                        (Some(a), Some(t)) => music
+                            .albums_named(
+                                &cellarr_core::normalize_name(&a),
+                                &[cellarr_core::normalize_name(&t)],
+                            )
+                            .await
+                            .map_err(|e| format!("album lookup: {e}"))?
+                            .into_iter()
+                            .map(|hit| hit.album)
+                            .find(|al| req.artist.is_none_or(|ar| al.artist_content_id == ar))
+                            .map(|al| al.content_id),
+                        _ => None,
+                    }
+                }
+            };
+            groups.entry(album).or_default().push(path.clone());
+        }
+
+        let download_id = req.download_id.clone();
+        let candidate = |path: &std::path::Path, album, tracks, rejections| MusicCandidate {
+            path: path.to_string_lossy().to_string(),
+            size: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+            album,
+            tracks,
+            quality: cellarr_fs::read_audio_tags(path)
+                .as_ref()
+                .and_then(cellarr_fs::audio_quality_name)
+                .map(str::to_string),
+            download_id: download_id.clone(),
+            rejections,
+        };
+        let mut out = Vec::new();
+        for (album, files) in groups {
+            let Some(album) = album else {
+                for f in &files {
+                    out.push(candidate(
+                        f,
+                        None,
+                        Vec::new(),
+                        vec!["No album in the library matches this file's tags".to_string()],
+                    ));
+                }
+                continue;
+            };
+            let Some(album_ref) = self
+                .db
+                .content()
+                .get(album)
+                .await
+                .map_err(|e| format!("album: {e}"))?
+            else {
+                continue;
+            };
+            let title = music
+                .album_by_content(album)
+                .await
+                .map_err(|e| format!("album: {e}"))?
+                .map(|a| a.title)
+                .unwrap_or_default();
+            match cellarr_jobs::music_import::plan_album_placements(
+                &self.db, &album_ref, &title, &files,
+            )
+            .await
+            {
+                Ok(placed) => {
+                    for f in &files {
+                        let tracks: Vec<cellarr_core::ContentId> = placed
+                            .iter()
+                            .filter(|(p, _)| p == f)
+                            .map(|(_, t)| t.id)
+                            .collect();
+                        let rejections = if tracks.is_empty() {
+                            vec!["Couldn't find a matching track on the album".to_string()]
+                        } else {
+                            Vec::new()
+                        };
+                        out.push(candidate(f, Some(album), tracks, rejections));
+                    }
+                }
+                Err(reason) => {
+                    for f in &files {
+                        out.push(candidate(f, Some(album), Vec::new(), vec![reason.clone()]));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn import_music(
+        &self,
+        files: Vec<cellarr_api::manual_import::MusicImportFile>,
+    ) -> Result<(usize, Vec<String>), String> {
+        use cellarr_core::repo::GrabRepository;
+        let mut by_album: std::collections::BTreeMap<
+            (cellarr_core::ContentId, Option<String>),
+            Vec<cellarr_api::manual_import::MusicImportFile>,
+        > = std::collections::BTreeMap::new();
+        for f in files {
+            by_album
+                .entry((f.album, f.download_id.clone().filter(|d| !d.is_empty())))
+                .or_default()
+                .push(f);
+        }
+        let music = self.db.music();
+        let mut imported = 0;
+        let mut errors = Vec::new();
+        for ((album, download_id), files) in by_album {
+            let Some(album_ref) = self
+                .db
+                .content()
+                .get(album)
+                .await
+                .map_err(|e| format!("album: {e}"))?
+            else {
+                errors.push(format!("album {album} is not in the library"));
+                continue;
+            };
+            // Only this album's tracks may be targets.
+            let tracks: std::collections::HashMap<cellarr_core::ContentId, cellarr_core::Track> =
+                music
+                    .tracks_for_album(album)
+                    .await
+                    .map_err(|e| format!("tracks: {e}"))?
+                    .into_iter()
+                    .map(|t| (t.content_id, t))
+                    .collect();
+            let mut placements = Vec::new();
+            for f in &files {
+                for t in &f.tracks {
+                    match (tracks.get(t), self.db.content().get(*t).await) {
+                        (Some(_), Ok(Some(track_ref))) => {
+                            placements.push((std::path::PathBuf::from(&f.path), track_ref));
+                        }
+                        _ => errors.push(format!("{}: track {t} is not on album {album}", f.path)),
+                    }
+                }
+            }
+            if placements.is_empty() {
+                continue;
+            }
+            let folder = common_folder(&placements);
+            let Some((_, client, config)) = self.env.resolve(&album_ref).await? else {
+                errors.push(format!(
+                    "album {album}: no library configuration to import with"
+                ));
+                continue;
+            };
+            let indexer = DbIndexerSet::new(self.db.clone());
+            let runner = PipelineRunner::new(
+                &indexer,
+                &client,
+                &self.registry,
+                &self.db,
+                &self.clock,
+                &config,
+            );
+            let grab = match download_id.as_deref() {
+                Some(dl) => match self
+                    .db
+                    .grabs()
+                    .by_download_id(dl)
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    Some(id) => self.db.grabs().get(id).await.map_err(|e| e.to_string())?,
+                    None => None,
+                },
+                None => None,
+            };
+            let n = placements.len();
+            let result = match &grab {
+                Some(g) => {
+                    runner
+                        .import_completed_with(g, &folder, Some(placements))
+                        .await
+                }
+                None => {
+                    runner
+                        .import_music_files(&album_ref, &folder, placements)
+                        .await
+                }
+            };
+            match result {
+                Ok(_) => imported += n,
+                Err(e) => errors.push(format!("album {album}: {e}")),
+            }
+        }
+        Ok((imported, errors))
+    }
+
+    async fn scan_artist_folder(
+        &self,
+        artist: cellarr_core::ContentId,
+        folder: String,
+    ) -> Result<(usize, Vec<String>), String> {
+        if !std::path::Path::new(&folder).is_dir() {
+            // Lidarr skips an artist whose folder does not exist yet.
+            return Ok((0, Vec::new()));
+        }
+        let candidates = self
+            .scan_music(cellarr_api::manual_import::MusicScanRequest {
+                folder: Some(folder),
+                download_id: None,
+                artist: Some(artist),
+            })
+            .await?;
+        let held = self
+            .db
+            .music()
+            .track_files_for_artist(artist)
+            .await
+            .map_err(|e| format!("track files: {e}"))?;
+        let tracked: std::collections::HashSet<String> =
+            held.iter().map(|f| f.file.path.clone()).collect();
+        let mut filled: std::collections::HashSet<cellarr_core::ContentId> =
+            held.iter().map(|f| f.track_content_id).collect();
+        // Only an untracked file that its tags place, without doubt, on tracks
+        // that have no file: never a second copy of a track, never an upgrade.
+        let mut by_album: std::collections::BTreeMap<
+            cellarr_core::ContentId,
+            Vec<(std::path::PathBuf, cellarr_core::ContentId)>,
+        > = std::collections::BTreeMap::new();
+        for c in candidates {
+            let Some(album) = c.album else { continue };
+            if !c.rejections.is_empty()
+                || c.tracks.is_empty()
+                || tracked.contains(&c.path)
+                || c.tracks.iter().any(|t| filled.contains(t))
+            {
+                continue;
+            }
+            filled.extend(c.tracks.iter().copied());
+            let path = std::path::PathBuf::from(&c.path);
+            for t in c.tracks {
+                by_album.entry(album).or_default().push((path.clone(), t));
+            }
+        }
+        let mut taken = 0;
+        let mut errors = Vec::new();
+        for (album, files) in by_album {
+            let Some(album_ref) = self
+                .db
+                .content()
+                .get(album)
+                .await
+                .map_err(|e| format!("album: {e}"))?
+            else {
+                continue;
+            };
+            let mut placements = Vec::with_capacity(files.len());
+            for (path, track) in files {
+                match self.db.content().get(track).await {
+                    Ok(Some(track_ref)) => placements.push((path, track_ref)),
+                    _ => errors.push(format!("{}: track {track} is gone", path.display())),
+                }
+            }
+            if placements.is_empty() {
+                continue;
+            }
+            let Some((_, client, config)) = self.env.resolve(&album_ref).await? else {
+                errors.push(format!("album {album}: no library configuration"));
+                continue;
+            };
+            let indexer = DbIndexerSet::new(self.db.clone());
+            let runner = PipelineRunner::new(
+                &indexer,
+                &client,
+                &self.registry,
+                &self.db,
+                &self.clock,
+                &config,
+            );
+            let n = placements.len();
+            let folder = common_folder(&placements);
+            match runner
+                .adopt_music_files(&album_ref, &folder, placements)
+                .await
+            {
+                Ok(_) => taken += n,
+                Err(e) => errors.push(format!("album {album}: {e}")),
+            }
+        }
+        Ok((taken, errors))
+    }
+}
+
+/// The folder holding every file of a placement list.
+fn common_folder(placements: &[(std::path::PathBuf, ContentRef)]) -> String {
+    let mut parents = placements
+        .iter()
+        .filter_map(|(p, _)| p.parent().map(std::path::Path::to_path_buf));
+    let Some(mut common) = parents.next() else {
+        return String::new();
+    };
+    for p in parents {
+        while !p.starts_with(&common) {
+            match common.parent() {
+                Some(up) => common = up.to_path_buf(),
+                None => break,
+            }
+        }
+    }
+    common.to_string_lossy().to_string()
+}
+
+impl LiveManualImport {
+    /// The folder to scan for a music manual import: the given one, or the
+    /// tracked download's (asked of its client, remapped to cellarr's view).
+    async fn music_folder(
+        &self,
+        folder: Option<&str>,
+        download_id: Option<&str>,
+    ) -> Result<(String, Option<cellarr_core::Grab>), String> {
+        use cellarr_core::repo::GrabRepository;
+        if let Some(f) = folder.filter(|f| !f.trim().is_empty()) {
+            return Ok((f.to_string(), None));
+        }
+        let Some(dl) = download_id.filter(|d| !d.trim().is_empty()) else {
+            return Err("a folder or a downloadId is required".into());
+        };
+        let id = self
+            .db
+            .grabs()
+            .by_download_id(dl)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("no download {dl} is tracked"))?;
+        let grab = self
+            .db
+            .grabs()
+            .get(id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("no download {dl} is tracked"))?;
+        let (_, client, config) = self
+            .env
+            .resolve(&grab.request.content_ref)
+            .await?
+            .ok_or_else(|| "no download client is configured".to_string())?;
+        let status = client
+            .status(dl)
+            .await
+            .map_err(|e| format!("download client: {e}"))?;
+        let reported = status
+            .content_path
+            .ok_or_else(|| "the download has no files yet".to_string())?;
+        let path = cellarr_core::apply_remote_path_mappings(
+            &config.remote_path_mappings,
+            &config.client_host,
+            &reported,
+        );
+        Ok((path, Some(grab)))
     }
 }
 
@@ -3577,7 +4239,10 @@ mod import_backoff_tests {
         let mut previous = time::Duration::ZERO;
         for attempts in 1..40u32 {
             let wait = import_retry_backoff(attempts);
-            assert!(wait > time::Duration::ZERO, "attempt {attempts} waited zero");
+            assert!(
+                wait > time::Duration::ZERO,
+                "attempt {attempts} waited zero"
+            );
             assert!(wait >= previous, "attempt {attempts} went backwards");
             assert!(wait <= time::Duration::hours(6));
             previous = wait;

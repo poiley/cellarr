@@ -44,9 +44,8 @@ use cellarr_core::{
     history::{DecisionLogRecord, HistoryEvent, HistoryRecord},
     pipeline::{Stage, Transition, TransitionKind},
     ContentMatch, ContentRef, CustomFormat, Decision, DownloadState, Grab, GrabId, GrabRequest,
-    Protocol,
-    GrabStatus, IndexerId, NamingTokens, ParsedRelease, PipelineRunId, PlannedMove, QualityProfile,
-    QualityRanking, Release, Score,
+    GrabStatus, IndexerId, NamingTokens, ParsedRelease, PipelineRunId, PlannedMove, Protocol,
+    QualityProfile, QualityRanking, Release, Score,
 };
 use cellarr_core::{
     repo::{DecisionLogRepository, GrabRepository, HistoryRepository},
@@ -997,7 +996,7 @@ where
             // unresolvable absolute (or identify failure) is skipped for the
             // preview rather than held — the user is browsing candidates, not
             // committing a placement.
-            let parsed = cellarr_parse::parse_title(&release.title);
+            let parsed = cellarr_parse::parse_title_for(content.media_type, &release.title);
             let parsed = match self.remap_absolute_coords(content, parsed).await {
                 Ok(p) => p,
                 Err(_) => continue,
@@ -1161,7 +1160,7 @@ where
 
         // Parse + reconcile any anime absolute, exactly as a run does. An
         // unresolvable absolute holds for manual resolution — never a guess.
-        let parsed = cellarr_parse::parse_title(&release.title);
+        let parsed = cellarr_parse::parse_title_for(content.media_type, &release.title);
         let parsed = match self.remap_absolute_coords(content, parsed).await {
             Ok(p) => p,
             Err(reason) => {
@@ -1286,7 +1285,7 @@ where
                 continue;
             }
             // --- Parse (real cellarr-parse on the *title*) ----------------
-            let parsed = cellarr_parse::parse_title(&release.title);
+            let parsed = cellarr_parse::parse_title_for(content.media_type, &release.title);
 
             // --- Identify: anime absolute->episode remap (the XEM call-site) --
             // An anime release advertises an *absolute* episode number; the
@@ -1736,6 +1735,14 @@ where
 
     /// The currently-best on-disk file for `content`, expressed for the decision
     /// engine. Reads through the real media-file repository.
+    /// An album's title, for checking a download against it.
+    async fn album_title(&self, album: &ContentRef) -> String {
+        match self.db.music().album_by_content(album.id).await {
+            Ok(Some(a)) => a.title,
+            _ => String::new(),
+        }
+    }
+
     async fn on_disk_for(&self, content: &ContentRef) -> Result<Option<OnDiskFile>> {
         use cellarr_core::repo::MediaFileRepository;
         let files = self
@@ -1778,6 +1785,11 @@ where
         destinations: &[(String, cellarr_core::ContentId)],
     ) -> Result<()> {
         use cellarr_core::repo::MediaFileRepository;
+        if title_parsed.music.is_some() {
+            return self
+                .persist_imported_tracks(title_parsed, release_type, destinations)
+                .await;
+        }
         // The quality the decision engine graded the grab on, single-sourced from
         // core's catalogue. A parse it cannot bucket lands on the Unknown
         // sentinel, which still records the file as present (so the node is no
@@ -1847,6 +1859,81 @@ where
                 .link(*owner, file_id)
                 .await
                 .map_err(|e| JobError::Persistence(Box::new(e)))?;
+        }
+        Ok(())
+    }
+
+    /// Record the track files an album import placed: one `media_file` per
+    /// file, graded by the release title, or by the file itself when the title
+    /// stated no quality, and linked to its track and to the album.
+    ///
+    /// A track that already held a file at another path (an upgrade, say MP3 to
+    /// FLAC) has the superseded file removed, but only once the new one is
+    /// recorded, and only if it lies inside the library.
+    async fn persist_imported_tracks(
+        &self,
+        title_parsed: &ParsedRelease,
+        release_type: cellarr_core::ReleaseType,
+        destinations: &[(String, cellarr_core::ContentId)],
+    ) -> Result<()> {
+        let from_title = cellarr_core::resolve_quality(title_parsed, &self.config.ranking);
+        let mut seen = std::collections::BTreeSet::new();
+        for (dest, track) in destinations {
+            if !seen.insert(dest.clone()) {
+                continue;
+            }
+            let path = std::path::Path::new(dest);
+            let tags = cellarr_fs::read_audio_tags(path);
+            let quality = if is_unknown_quality(&from_title) {
+                tags.as_ref()
+                    .and_then(cellarr_fs::audio_quality_name)
+                    .and_then(|name| self.config.ranking.by_name(name))
+                    .unwrap_or_else(|| from_title.clone())
+            } else {
+                from_title.clone()
+            };
+            let media_info = tags.as_ref().map(|t| {
+                serde_json::json!({
+                    "source": "audio-tags",
+                    "codec": t.codec,
+                    "bitrateKbps": t.bitrate_kbps,
+                    "sampleRate": t.sample_rate,
+                    "bitDepth": t.bit_depth,
+                    "durationMs": t.duration_ms,
+                })
+            });
+            let file = cellarr_core::MediaFile {
+                id: cellarr_core::MediaFileId::new(),
+                path: dest.clone(),
+                size: std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0),
+                quality,
+                languages: Vec::new(),
+                media_info,
+                custom_format_score: None,
+                release_type: Some(release_type),
+            };
+            self.db
+                .music()
+                .record_track_file(*track, file, None, None)
+                .await
+                .map_err(|e| JobError::Persistence(Box::new(e)))?;
+            let superseded = self
+                .db
+                .music()
+                .other_track_files(*track, dest)
+                .await
+                .map_err(|e| JobError::Persistence(Box::new(e)))?;
+            for (id, old) in superseded {
+                self.db
+                    .music()
+                    .delete_track_file(id)
+                    .await
+                    .map_err(|e| JobError::Persistence(Box::new(e)))?;
+                let old = std::path::PathBuf::from(old);
+                if old.starts_with(&self.config.library_root) && old.exists() {
+                    let _ = tokio::fs::remove_file(&old).await;
+                }
+            }
         }
         Ok(())
     }
@@ -2080,7 +2167,15 @@ where
             None => None,
         };
         match self
-            .import(grab_id, matched_ref, parsed, &content_path, replaced)
+            .import(
+                grab_id,
+                matched_ref,
+                parsed,
+                &content_path,
+                replaced,
+                None,
+                false,
+            )
             .await
         {
             Ok(destinations) => {
@@ -2088,6 +2183,7 @@ where
                 // matters solely to persistence.
                 let paths: Vec<String> = destinations.iter().map(|(p, _)| p.clone()).collect();
                 self.set_grab_status(grab_id, GrabStatus::Imported).await?;
+                self.release_imported_download(&download_id).await;
                 // Persist a media_file row for each imported destination, carrying
                 // the durable release type, and link it to the content node. This
                 // is what makes the import "stick" in the authoritative state: the
@@ -2112,18 +2208,14 @@ where
                 } else {
                     NotificationEvent::Import
                 };
-                self.fire_provider_files(
-                    import_event,
-                    matched_ref,
-                    release,
-                    &grab_quality,
-                    &paths,
-                )
-                .await;
+                self.fire_provider_files(import_event, matched_ref, release, &grab_quality, &paths)
+                    .await;
                 *stage = self.advance(run_id, *stage, None).await?; // -> Rename
                 self.fire_files_webhook(WebhookEventType::Rename, matched_ref, &paths)
                     .await;
                 *stage = self.advance(run_id, *stage, None).await?; // -> Notify
+                self.music_history(content.id, &HistoryEvent::Imported { grab_id }, &paths)
+                    .await;
                 self.append_history(run_id, content.id, HistoryEvent::Imported { grab_id })
                     .await?;
                 self.advance(run_id, *stage, Some("imported".into()))
@@ -2377,16 +2469,21 @@ where
                 parsed.coordinates.iter().any(|c| match (c, &node.coords) {
                     (
                         Co::Episode {
-                            season: fs, episode: fe, ..
+                            season: fs,
+                            episode: fe,
+                            ..
                         },
                         Co::Episode {
-                            season: ns, episode: ne, ..
+                            season: ns,
+                            episode: ne,
+                            ..
                         },
                     ) => fs == ns && fe == ne,
                     (
                         Co::Absolute { number },
                         Co::Episode {
-                            absolute: Some(abs), ..
+                            absolute: Some(abs),
+                            ..
                         },
                     ) => number == abs,
                     _ => false,
@@ -2441,6 +2538,12 @@ where
         // as a replacement (cellarr-fs swaps in place or removes the old path), and
         // the stale row is dropped after commit so the new quality is recorded.
         replaced: Option<(cellarr_core::MediaFileId, String)>,
+        // An explicit file-to-track mapping (a manual import), used instead of
+        // planning one from the files' tags.
+        placements_override: Option<Vec<(std::path::PathBuf, ContentRef)>>,
+        // Take each file where it already is, inside the library, instead of
+        // placing a copy at its scheme name (a disk scan of an artist folder).
+        in_place: bool,
     ) -> std::result::Result<Vec<(String, cellarr_core::ContentId)>, ImportFailure> {
         let src = std::path::Path::new(content_path);
         if !src.exists() {
@@ -2448,7 +2551,13 @@ where
         }
         // Collect the source file(s). A single-file download is the file itself;
         // a directory is walked for its media files.
-        let sources = collect_sources(src).map_err(|e| format!("scan source: {e}"))?;
+        let is_music = matched_ref.media_type == cellarr_core::MediaType::Music;
+        let sources = if is_music {
+            crate::music_import::collect_audio_sources(src)
+        } else {
+            collect_sources(src)
+        }
+        .map_err(|e| format!("scan source: {e}"))?;
         if sources.is_empty() {
             return Err(format!("no importable files under {content_path}").into());
         }
@@ -2470,10 +2579,17 @@ where
         // season carries no `Episode` token, so `{Episode Block}` could not render,
         // and even if it could, every file in the pack would render to the same
         // destination and collide.
-        let placements = self
-            .resolve_pack_placements(matched_ref, &sources)
-            .await
-            .map_err(|e| format!("resolve pack placements: {e}"))?;
+        let placements = if let Some(explicit) = placements_override {
+            explicit
+        } else if is_music {
+            let title = self.album_title(matched_ref).await;
+            crate::music_import::plan_album_placements(self.db, matched_ref, &title, &sources)
+                .await?
+        } else {
+            self.resolve_pack_placements(matched_ref, &sources)
+                .await
+                .map_err(|e| format!("resolve pack placements: {e}"))?
+        };
 
         let mut moves = Vec::with_capacity(placements.len());
         use cellarr_core::repo::MediaFileRepository;
@@ -2499,7 +2615,11 @@ where
             );
             let rel = cellarr_fs::render_name(naming_format, &with_ext_token(&tokens, ext))
                 .map_err(|e| format!("render name: {e}"))?;
-            let dest = self.config.library_root.join(&rel);
+            let dest = if in_place {
+                source.clone()
+            } else {
+                self.config.library_root.join(&rel)
+            };
             let dest_str = dest.to_string_lossy().into_owned();
             let occupied = tokio::fs::try_exists(&dest).await.unwrap_or(false);
             // The TRACKED media_file already at this destination, if any (one lookup,
@@ -2536,6 +2656,9 @@ where
                     }
                 }
             }
+            if in_place && existing.is_some() {
+                return Err(format!("{dest_str} is already a tracked file").into());
+            }
             let adopt = replaces.is_none() && occupied && existing.is_none();
             moves.push(PlannedMove {
                 source_path: source.to_string_lossy().into_owned(),
@@ -2554,7 +2677,12 @@ where
         // match the grabbed episode fails a perfectly good import.
         let placed_sources: Vec<std::path::PathBuf> =
             placements.iter().map(|(p, _)| p.clone()).collect();
-        verify_second_parse(title_parsed, &placed_sources)?;
+        // The second-parse cross-check reads video numbering out of file names; a
+        // music file's identity was already established from its own tags when it
+        // was placed on a track.
+        if !is_music {
+            verify_second_parse(title_parsed, &placed_sources)?;
+        }
 
         let plan = cellarr_fs::plan_import(grab_id, moves)
             .await
@@ -2596,12 +2724,7 @@ where
             .moves
             .into_iter()
             .zip(placements.iter())
-            .map(|(m, (_, target))| {
-                (
-                    m.destination_path.to_string_lossy().into_owned(),
-                    target.id,
-                )
-            })
+            .map(|(m, (_, target))| (m.destination_path.to_string_lossy().into_owned(), target.id))
             .collect();
 
         // A completed replacement supersedes each old file: cellarr-fs has already
@@ -2649,10 +2772,24 @@ where
         // Best-effort, post-commit metadata sidecars (Kodi/Jellyfin `.nfo`). The
         // media is already durable; a sidecar failure is logged and never fails
         // the import (so the crash-safe stage->verify->commit guarantee stands).
-        if self.config.write_nfo {
-            let nfo_paths: Vec<String> =
-                destinations.iter().map(|(p, _)| p.clone()).collect();
+        if self.config.write_nfo
+            && matches!(
+                matched_ref.media_type,
+                cellarr_core::MediaType::Movie | cellarr_core::MediaType::Tv
+            )
+        {
+            let nfo_paths: Vec<String> = destinations.iter().map(|(p, _)| p.clone()).collect();
             self.write_nfo_sidecars(matched_ref, &nfo_paths).await;
+        }
+
+        // The plugin sidecar stages a finished download under its own root; the
+        // library file is a hardlink or copy of it, so the staged copy is spent.
+        for (src, (dst, _)) in plan.moves.iter().zip(destinations.iter()) {
+            remove_spent_staged_copy(
+                std::path::Path::new(&src.source_path),
+                std::path::Path::new(dst),
+            )
+            .await;
         }
 
         Ok(destinations)
@@ -2680,6 +2817,21 @@ where
         grab: &Grab,
         content_path: &str,
     ) -> std::result::Result<Vec<String>, ImportFailure> {
+        self.import_completed_with(grab, content_path, None).await
+    }
+
+    /// [`import_completed`](Self::import_completed) with the file-to-track mapping
+    /// chosen by hand (Lidarr's ManualImport): the files go exactly where they were
+    /// mapped, through the same staged, verified import, and the grab is finalized.
+    ///
+    /// # Errors
+    /// As [`import_completed`](Self::import_completed).
+    pub async fn import_completed_with(
+        &self,
+        grab: &Grab,
+        content_path: &str,
+        placements_override: Option<Vec<(std::path::PathBuf, ContentRef)>>,
+    ) -> std::result::Result<Vec<String>, ImportFailure> {
         // Re-parse the release title for quality/naming, as the inline Import stage
         // does. But the grab's content_ref is the CONFIRMED target the pipeline
         // already identified — and, for anime, remapped from the absolute number to
@@ -2689,7 +2841,10 @@ where
         // Align the parsed coordinates with the grab's committed identity so the
         // verify checks the file against the right episode. The durable release type
         // is likewise taken from the grab (recorded at Grab) rather than re-derived.
-        let mut parsed = cellarr_parse::parse_title(&grab.request.release.title);
+        let mut parsed = cellarr_parse::parse_title_for(
+            grab.request.content_ref.media_type,
+            &grab.request.release.title,
+        );
         parsed.coordinates = vec![grab.request.content_ref.coords.clone()];
         let release_type = grab
             .request
@@ -2721,7 +2876,15 @@ where
         // Reconcile finalization is never an upgrade (it imports a completed
         // download onto a node); no file is being replaced.
         let destinations = self
-            .import(grab.id, matched_ref, &parsed, content_path, None)
+            .import(
+                grab.id,
+                matched_ref,
+                &parsed,
+                content_path,
+                None,
+                placements_override,
+                false,
+            )
             .await?;
         self.persist_imported_files(&parsed, release_type, &destinations)
             .await
@@ -2729,6 +2892,16 @@ where
         self.set_grab_status(grab.id, GrabStatus::Imported)
             .await
             .map_err(|e| format!("set imported: {e}"))?;
+        if let Some(download_id) = grab.download_id.as_deref() {
+            self.release_imported_download(download_id).await;
+        }
+        let imported_paths: Vec<String> = destinations.iter().map(|(p, _)| p.clone()).collect();
+        self.music_history(
+            matched_ref.id,
+            &HistoryEvent::Imported { grab_id: grab.id },
+            &imported_paths,
+        )
+        .await;
         // Record the import in history (parity with the inline path) so the activity
         // view shows a reconcile-finalized import too, and close the run in the
         // decision log so it reads as a completed acquisition rather than one that
@@ -2753,6 +2926,90 @@ where
         let paths: Vec<String> = destinations.iter().map(|(p, _)| p.clone()).collect();
         self.fire_files_webhook(WebhookEventType::Download, matched_ref, &paths)
             .await;
+        Ok(paths)
+    }
+
+    /// After a successful import, drop a Soulseek download's transfer records
+    /// from slskd (they stay listed forever otherwise). Soulseek has no seeding,
+    /// so nothing is owed to the network; the data is left alone (`delete_data`
+    /// false), since it is the import's source and the operator's to clean up.
+    /// Torrents are left to their client's own rules (ratio, minimum seed time)
+    /// and Usenet is handled by the reconcile sweep. Best-effort.
+    async fn release_imported_download(&self, download_id: &str) {
+        if !cellarr_download::slskd::is_download_id(download_id) {
+            return;
+        }
+        if let Err(e) = self.client.remove(download_id, false).await {
+            tracing::warn!(%download_id, error = %e, "removing the imported Soulseek transfers from slskd failed");
+        }
+    }
+
+    /// Import files mapped by hand onto an album's tracks when no grab owns them
+    /// (a folder dropped by hand). Same staged, verified import; the quality is
+    /// read from the files.
+    ///
+    /// # Errors
+    /// The import failure, per [`ImportFailure`].
+    pub async fn import_music_files(
+        &self,
+        album: &ContentRef,
+        content_path: &str,
+        placements: Vec<(std::path::PathBuf, ContentRef)>,
+    ) -> std::result::Result<Vec<String>, ImportFailure> {
+        self.place_music_files(album, content_path, placements, false)
+            .await
+    }
+
+    /// Take audio files already inside the library as the tracks they were
+    /// mapped to, where they are: nothing is moved, copied or renamed. This is
+    /// Lidarr's disk scan of an artist folder, for files another tool put there.
+    ///
+    /// # Errors
+    /// The import failure, per [`ImportFailure`]; a file that is already
+    /// tracked is one.
+    pub async fn adopt_music_files(
+        &self,
+        album: &ContentRef,
+        content_path: &str,
+        placements: Vec<(std::path::PathBuf, ContentRef)>,
+    ) -> std::result::Result<Vec<String>, ImportFailure> {
+        self.place_music_files(album, content_path, placements, true)
+            .await
+    }
+
+    async fn place_music_files(
+        &self,
+        album: &ContentRef,
+        content_path: &str,
+        placements: Vec<(std::path::PathBuf, ContentRef)>,
+        in_place: bool,
+    ) -> std::result::Result<Vec<String>, ImportFailure> {
+        let title = self.album_title(album).await;
+        let parsed = cellarr_parse::parse_title_for(album.media_type, &title);
+        let release_type = cellarr_core::ReleaseType::from_parsed(&parsed);
+        let destinations = self
+            .import(
+                GrabId::new(),
+                album,
+                &parsed,
+                content_path,
+                None,
+                Some(placements),
+                in_place,
+            )
+            .await?;
+        self.persist_imported_files(&parsed, release_type, &destinations)
+            .await
+            .map_err(|e| format!("persist imported files: {e}"))?;
+        let paths: Vec<String> = destinations.into_iter().map(|(p, _)| p).collect();
+        self.music_history(
+            album.id,
+            &HistoryEvent::Imported {
+                grab_id: GrabId::new(),
+            },
+            &paths,
+        )
+        .await;
         Ok(paths)
     }
 
@@ -3006,6 +3263,13 @@ where
         content_id: cellarr_core::ContentId,
         event: HistoryEvent,
     ) -> Result<()> {
+        // An import's rows are written where the imported files are known.
+        if !matches!(
+            event,
+            HistoryEvent::Imported { .. } | HistoryEvent::Upgraded { .. }
+        ) {
+            self.music_history(content_id, &event, &[]).await;
+        }
         let record = HistoryRecord {
             at: self.now(),
             content_id,
@@ -3015,6 +3279,167 @@ where
         HistoryRepository::append(&self.db.history(), &record)
             .await
             .map_err(|e| JobError::Persistence(Box::new(e)))
+    }
+
+    /// Record an album's event in the Lidarr-shaped music history: the release
+    /// title, the download's id, the quality, and the details a Lidarr client
+    /// reads (indexer, client, guid; each imported file's path; a failure's
+    /// message). Best-effort: a failure here never fails the acquisition.
+    async fn music_history(
+        &self,
+        content_id: cellarr_core::ContentId,
+        event: &HistoryEvent,
+        imported: &[String],
+    ) {
+        if let Err(e) = self.try_music_history(content_id, event, imported).await {
+            tracing::warn!(%content_id, error = %e, "could not record music history");
+        }
+    }
+
+    async fn try_music_history(
+        &self,
+        content_id: cellarr_core::ContentId,
+        event: &HistoryEvent,
+        imported: &[String],
+    ) -> std::result::Result<(), String> {
+        use serde_json::json;
+        let music = self.db.music();
+        let Some(album) = music
+            .album_by_content(content_id)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(()); // not an album: not music history
+        };
+        let artist_id = music
+            .artist_by_content(album.artist_content_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .map_or(0, |a| a.id);
+        let grab_id = match event {
+            HistoryEvent::Grabbed { grab_id, .. }
+            | HistoryEvent::DownloadCompleted { grab_id }
+            | HistoryEvent::DownloadFailed { grab_id, .. }
+            | HistoryEvent::Imported { grab_id }
+            | HistoryEvent::Upgraded { grab_id } => Some(*grab_id),
+            _ => None,
+        };
+        let grab = match grab_id {
+            Some(id) => GrabRepository::get(&self.db.grabs(), id)
+                .await
+                .map_err(|e| e.to_string())?,
+            None => None,
+        };
+        let title = grab
+            .as_ref()
+            .map_or_else(|| album.title.clone(), |g| g.request.release.title.clone());
+        let parsed = cellarr_parse::parse_title_for(cellarr_core::MediaType::Music, &title);
+        let quality_name = cellarr_core::resolve_quality(&parsed, &self.config.ranking).name;
+        let quality = |name: &str| {
+            json!({
+                "quality": cellarr_core::lidarr_quality_id(name),
+                "revision": { "version": 1, "real": 0, "isRepack": false },
+            })
+        };
+        let config = self.db.config();
+        let (indexer, client) = match &grab {
+            Some(g) => (
+                config
+                    .list_indexers()
+                    .await
+                    .ok()
+                    .and_then(|l| l.into_iter().find(|i| i.id == g.request.indexer_id))
+                    .map(|i| i.name),
+                config
+                    .list_download_clients()
+                    .await
+                    .ok()
+                    .and_then(|l| l.into_iter().find(|c| c.id == g.request.client_id))
+                    .map(|c| c.name),
+            ),
+            None => (None, None),
+        };
+        let download_id = grab.as_ref().and_then(|g| g.download_id.clone());
+        let date = self
+            .now()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default();
+        let row = |event_type: i64,
+                   track_id: i64,
+                   quality: serde_json::Value,
+                   data: serde_json::Value| {
+            cellarr_db::MusicHistoryRow {
+                id: None,
+                album_id: album.id,
+                artist_id,
+                track_id,
+                source_title: title.clone(),
+                quality,
+                date: date.clone(),
+                event_type,
+                data,
+                download_id: download_id.clone(),
+            }
+        };
+        let client_data = json!({ "downloadClient": client, "downloadClientName": client });
+        let mut rows = Vec::new();
+        match event {
+            HistoryEvent::Grabbed { .. } => {
+                let release = grab.as_ref().map(|g| &g.request.release);
+                rows.push(row(
+                    1,
+                    0,
+                    quality(&quality_name),
+                    json!({
+                        "indexer": indexer,
+                        "downloadClient": client,
+                        "downloadClientName": client,
+                        "guid": release.and_then(|r| r.guid.clone()),
+                        "size": release.and_then(|r| r.size),
+                        "protocol": release.map(|r| match r.protocol {
+                            cellarr_core::Protocol::Torrent => "torrent",
+                            cellarr_core::Protocol::Usenet => "usenet",
+                        }),
+                        "releaseSource": "Search",
+                    }),
+                ));
+            }
+            HistoryEvent::DownloadFailed { detail, .. } => {
+                let mut data = client_data.clone();
+                data["message"] = json!(detail);
+                rows.push(row(4, 0, quality(&quality_name), data));
+            }
+            HistoryEvent::Deleted { detail } => {
+                rows.push(row(5, 0, quality("Unknown"), json!({ "reason": detail })));
+            }
+            HistoryEvent::Imported { .. } | HistoryEvent::Upgraded { .. } => {
+                let files = music
+                    .track_files_for_album(content_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let tracks = music
+                    .tracks_for_album(content_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                for path in imported {
+                    let file = files.iter().find(|f| &f.file.path == path);
+                    let track_id = file
+                        .and_then(|f| tracks.iter().find(|t| t.content_id == f.track_content_id))
+                        .map_or(0, |t| t.id);
+                    let file_quality =
+                        file.map_or(quality_name.clone(), |f| f.file.quality.name.clone());
+                    let mut data = client_data.clone();
+                    data["importedPath"] = json!(path);
+                    rows.push(row(3, track_id, quality(&file_quality), data));
+                }
+                rows.push(row(8, 0, quality(&quality_name), client_data.clone()));
+            }
+            _ => {}
+        }
+        music
+            .append_music_history(rows)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn set_grab_status(&self, id: GrabId, status: GrabStatus) -> Result<()> {
@@ -3884,7 +4309,8 @@ fn naming_format_for(configured: &str, media_type: cellarr_core::MediaType) -> &
         MediaType::Movie => "{Movie Title}",
         MediaType::Tv => "{Series Title}",
         // Music/book formats key off the generic {Title} token.
-        MediaType::Music | MediaType::Book => "{Title}",
+        MediaType::Music => "{Artist Name}",
+        MediaType::Book => "{Title}",
     };
     if configured.contains(primary_token) {
         return configured;
@@ -3916,6 +4342,14 @@ fn naming_format_for_node<'a>(
         && !anime_format.trim().is_empty()
         && cellarr_fs::has_absolute_episode(tokens);
     let chosen = if use_anime { anime_format } else { format };
+    // A multi-disc album keeps each disc in its own folder; the `Medium` token is
+    // only supplied for one, so its presence selects that layout.
+    if media_type == MediaType::Music
+        && !chosen.contains("{Artist Name}")
+        && tokens.tokens.iter().any(|(k, _)| k == "Medium")
+    {
+        return "{Artist Folder}/{Album Title} ({Release Year})/CD{Medium}/{Track} - {Track Title}.{Extension}";
+    }
     naming_format_for(chosen, media_type)
 }
 
@@ -3930,7 +4364,10 @@ fn default_naming_format(media_type: cellarr_core::MediaType) -> &'static str {
             "{Series Title}/Season {Season}/{Series Title} - S{Season}E{Episode}.{Extension}"
         }
         MediaType::Movie => "{Movie Title} ({Release Year})/{Movie Title}.{Extension}",
-        MediaType::Music | MediaType::Book => "{Title}.{Extension}",
+        MediaType::Music => {
+            "{Artist Folder}/{Album Title} ({Release Year})/{Track} - {Track Title}.{Extension}"
+        }
+        MediaType::Book => "{Title}.{Extension}",
     }
 }
 
@@ -3952,6 +4389,67 @@ fn with_ext_token(tokens: &NamingTokens, ext: &str) -> NamingTokens {
 /// (`tracing::warn`) and swallowed — it never rolls back, corrupts, or fails the
 /// import. Permissions are applied *after* extras so a placed subtitle inherits the
 /// configured mode too.
+static STAGING_ROOTS: std::sync::RwLock<Vec<std::path::PathBuf>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// Register the folders a plugin sidecar stages finished downloads under. After a
+/// successful import the staged source copy beneath one of these is removed.
+/// Nothing outside a registered root is ever removed; empty by default.
+pub fn set_staging_roots(roots: Vec<std::path::PathBuf>) {
+    if let Ok(mut g) = STAGING_ROOTS.write() {
+        *g = roots;
+    }
+}
+
+/// Remove `src` if it lies strictly inside a registered staging root and the
+/// library file `dst` exists with the same size. Best-effort; empty parent
+/// folders left behind (below the root) are pruned.
+async fn remove_spent_staged_copy(src: &std::path::Path, dst: &std::path::Path) {
+    let roots = STAGING_ROOTS.read().map(|g| g.clone()).unwrap_or_default();
+    if roots.is_empty() || src == dst {
+        return;
+    }
+    let (Ok(src_c), Ok(dst_c)) = (
+        tokio::fs::canonicalize(src).await,
+        tokio::fs::canonicalize(dst).await,
+    ) else {
+        return;
+    };
+    if src_c == dst_c {
+        return;
+    }
+    let mut root_hit = None;
+    for r in &roots {
+        if let Ok(rc) = tokio::fs::canonicalize(r).await {
+            if src_c.starts_with(&rc) && src_c != rc {
+                root_hit = Some(rc);
+                break;
+            }
+        }
+    }
+    let Some(root) = root_hit else { return };
+    let (Ok(sm), Ok(dm)) = (
+        tokio::fs::metadata(&src_c).await,
+        tokio::fs::metadata(&dst_c).await,
+    ) else {
+        return;
+    };
+    if !sm.is_file() || !dm.is_file() || sm.len() != dm.len() {
+        return;
+    }
+    if let Err(e) = tokio::fs::remove_file(&src_c).await {
+        tracing::warn!(path = %src_c.display(), error = %e, "removing staged copy failed");
+        return;
+    }
+    let mut dir = src_c.parent().map(std::path::Path::to_path_buf);
+    while let Some(d) = dir {
+        if d == root || !d.starts_with(&root) || tokio::fs::remove_dir(&d).await.is_err() {
+            break;
+        }
+        dir = d.parent().map(std::path::Path::to_path_buf);
+    }
+}
+
 async fn apply_post_commit(
     extra_files: &cellarr_core::ExtraFileImport,
     permissions: &cellarr_core::ImportPermissions,
@@ -4248,7 +4746,10 @@ fn coords_agree(
         // `absoluteNumber`). Without this the coordinate guard would reject the very
         // adoption the matcher just chose.
         Co::Absolute { number } => title_coords.iter().any(|tc| match tc {
-            Co::Episode { absolute: Some(abs), .. } => abs == number,
+            Co::Episode {
+                absolute: Some(abs),
+                ..
+            } => abs == number,
             // A MOVIE has no absolute episode numbering, so a bare number parsed out
             // of a film's own title is a parser artifact, never evidence that the
             // file is the wrong content. Films are full of them — "Evangelion:
@@ -4303,10 +4804,8 @@ mod tests {
             !is_unknown_quality(&graded),
             "a title that states its quality is graded from the title"
         );
-        let ungraded = cellarr_core::resolve_quality(
-            &cellarr_parse::parse_title("Movie (2019)"),
-            &ranking,
-        );
+        let ungraded =
+            cellarr_core::resolve_quality(&cellarr_parse::parse_title("Movie (2019)"), &ranking);
         assert!(
             is_unknown_quality(&ungraded),
             "a library-scheme name states no quality, so the file must be asked"
@@ -4324,7 +4823,9 @@ mod tests {
         // readable. (A missing arm would fail to compile, but this also pins the
         // strings against accidental blanking.)
         let cases = [
-            reason_text(&R::QualityNotAllowed { quality: "Bluray-720p".to_string() }),
+            reason_text(&R::QualityNotAllowed {
+                quality: "Bluray-720p".to_string(),
+            }),
             reason_text(&R::BelowMinimumCustomFormatScore),
             reason_text(&R::Blocklisted),
             reason_text(&R::SizeOutOfRange),
@@ -4761,7 +5262,11 @@ mod source_collection_tests {
         std::os::unix::fs::symlink(&root, root.join("Season 1/loop")).unwrap();
 
         let found = collect_sources(&root).unwrap();
-        assert_eq!(found.len(), 1, "the loop must not multiply the result: {found:?}");
+        assert_eq!(
+            found.len(),
+            1,
+            "the loop must not multiply the result: {found:?}"
+        );
     }
 }
 

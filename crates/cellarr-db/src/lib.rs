@@ -26,6 +26,10 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+// Queries are written `sqlx::query(&pq(..))`. The borrow is needless on SQLite,
+// where `pq` returns `&str`, and required on Postgres, where it returns a
+// `String`; one spelling has to compile on both.
+#![cfg_attr(not(feature = "postgres"), allow(clippy::needless_borrow))]
 
 mod convert;
 mod db;
@@ -37,8 +41,10 @@ mod writer;
 pub use db::Database;
 pub use error::{DbError, Result};
 pub use repos::{
-    AuthRepo, AuthSession, BlocklistRepo, CacheRepo, ConfigRepo, ContentRepo, DecisionLogRepo,
-    GrabRepo, HistoryRepo, ImportListRepo, ManagedConfigRepo, ManagedEntity, MediaFileRepo,
-    PendingRelease, PendingReleaseRepo, ProfileRepo, TagRepo,
+    AlbumSort, AlbumWithArtist, AuthRepo, AuthSession, BlocklistRepo, CacheRepo, ConfigRepo,
+    ContentRepo, DecisionLogRepo, GrabRepo, HistoryRepo, ImportListRepo, ManagedConfigRepo,
+    ManagedEntity, MediaFileRepo, MusicHistoryFilter, MusicHistoryRow, MusicRepo, MusicStats,
+    NewAlbum, NewArtist, NewRelease, NewTrack, PendingRelease, PendingReleaseRepo, ProfileRepo,
+    RootFolderDefaults, RootFolderDefaultsRepo, TagRepo,
 };
 pub use writer::WriterHandle;

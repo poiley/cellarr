@@ -154,6 +154,8 @@ impl DbIndexerSet {
         self
     }
 
+    /// Use the daemon's shared fetcher pool instead of a private one, so a
+    /// FlareSolverr session outlives this set and is reused by the next.
     pub fn with_fetcher_pool(mut self, fetchers: Arc<FetcherPool>) -> Self {
         self.fetchers = fetchers;
         self
@@ -249,6 +251,61 @@ impl DbIndexerSet {
         // the `baseUrl` requirement below.
         if config.kind.eq_ignore_ascii_case("cardigann") {
             return self.build_cardigann(config);
+        }
+        // Native Soulseek: searches slskd directly. A row it cannot be built from
+        // (no URL/key, or `native: false`) falls through to the sidecar plugin.
+        if cellarr_download::slskd::is_slskd_kind(&config.kind) {
+            if let Ok(settings) = cellarr_download::SlskdSettings::from_json(&config.settings) {
+                return Ok(NabAdapter::Slskd(cellarr_download::SlskdIndexer::new(
+                    config.id,
+                    config.name.clone(),
+                    settings,
+                )));
+            }
+        }
+        // Native Apple Music: searches the catalogue directly. A row without a
+        // developer token (or with `native: false`) falls through to the sidecar.
+        if cellarr_download::applemusic::is_apple_kind(&config.kind) {
+            if let Ok(settings) =
+                cellarr_download::AppleMusicSettings::from_json_indexer(&config.settings)
+            {
+                return Ok(NabAdapter::AppleMusic(
+                    cellarr_download::AppleMusicIndexer::new(
+                        config.id,
+                        config.name.clone(),
+                        settings,
+                    ),
+                ));
+            }
+        }
+        // A loaded plugin implements this kind: it takes its own settings.
+        #[cfg(feature = "plugins")]
+        if let (Some(entry), Some(sidecar)) = (
+            cellarr_plugins::catalog::find(&config.kind).filter(|e| {
+                e.runtime == "dotnet" && e.kind == cellarr_plugins::catalog::EntryKind::Indexer
+            }),
+            cellarr_plugins::sidecar::global(),
+        ) {
+            return Ok(NabAdapter::Sidecar(
+                cellarr_plugins::sidecar::SidecarIndexer::new(
+                    sidecar,
+                    entry.name,
+                    config.settings.clone(),
+                    config.id,
+                    config.name.clone(),
+                ),
+            ));
+        }
+        #[cfg(feature = "plugins")]
+        if let Some(plugin) = cellarr_plugins::registry::global().get(&config.kind) {
+            if plugin.kind() == cellarr_plugins::PluginKind::Indexer {
+                return Ok(NabAdapter::Plugin(cellarr_plugins::PluginIndexer::new(
+                    plugin,
+                    config.settings.clone(),
+                    config.id,
+                    config.name.clone(),
+                )));
+            }
         }
 
         let raw_base =
@@ -371,6 +428,29 @@ pub enum NabAdapter {
     Newznab(NewznabIndexer),
     /// A Cardigann-definition tracker (HTML-scrape, interpreted from YAML).
     Cardigann(CardigannIndexer),
+    /// Soulseek, searched natively through slskd's API.
+    Slskd(cellarr_download::SlskdIndexer),
+    /// Apple Music, searched natively through the public catalogue API.
+    AppleMusic(cellarr_download::AppleMusicIndexer),
+    /// A WASM plugin indexer.
+    #[cfg(feature = "plugins")]
+    Plugin(cellarr_plugins::PluginIndexer),
+    /// A native Lidarr plugin indexer, hosted by the sidecar.
+    #[cfg(feature = "plugins")]
+    Sidecar(cellarr_plugins::sidecar::SidecarIndexer),
+}
+
+#[cfg(feature = "plugins")]
+fn plugin_err(e: cellarr_plugins::PluginError) -> IndexerError {
+    IndexerError::Unsupported(format!("plugin: {e}"))
+}
+
+fn slskd_err(e: cellarr_download::DownloadError) -> IndexerError {
+    IndexerError::Unsupported(format!("slskd: {e}"))
+}
+
+fn apple_err(e: cellarr_download::DownloadError) -> IndexerError {
+    IndexerError::Unsupported(format!("applemusic: {e}"))
 }
 
 impl NabAdapter {
@@ -379,6 +459,12 @@ impl NabAdapter {
             NabAdapter::Torznab(a) => a.search(terms).await,
             NabAdapter::Newznab(a) => a.search(terms).await,
             NabAdapter::Cardigann(a) => a.search(terms).await,
+            NabAdapter::Slskd(a) => a.search(terms).await.map_err(slskd_err),
+            NabAdapter::AppleMusic(a) => a.search(terms).await.map_err(apple_err),
+            #[cfg(feature = "plugins")]
+            NabAdapter::Plugin(a) => a.search(terms).await.map_err(plugin_err),
+            #[cfg(feature = "plugins")]
+            NabAdapter::Sidecar(a) => a.search(terms).await.map_err(plugin_err),
         }
     }
 
@@ -387,6 +473,11 @@ impl NabAdapter {
             NabAdapter::Torznab(a) => a.latest().await,
             NabAdapter::Newznab(a) => a.latest().await,
             NabAdapter::Cardigann(a) => a.latest().await,
+            NabAdapter::Slskd(_) | NabAdapter::AppleMusic(_) => Ok(Vec::new()),
+            #[cfg(feature = "plugins")]
+            NabAdapter::Plugin(a) => a.latest().await.map_err(plugin_err),
+            #[cfg(feature = "plugins")]
+            NabAdapter::Sidecar(a) => a.latest().await.map_err(plugin_err),
         }
     }
 
@@ -395,6 +486,11 @@ impl NabAdapter {
             NabAdapter::Torznab(a) => a.resolve(release).await,
             NabAdapter::Newznab(a) => a.resolve(release).await,
             NabAdapter::Cardigann(a) => a.resolve(release).await,
+            NabAdapter::Slskd(_) | NabAdapter::AppleMusic(_) => Ok(release),
+            #[cfg(feature = "plugins")]
+            NabAdapter::Plugin(_) => Ok(release),
+            #[cfg(feature = "plugins")]
+            NabAdapter::Sidecar(_) => Ok(release),
         }
     }
 }
@@ -462,9 +558,10 @@ impl Indexer for DbIndexerSet {
     }
 
     async fn latest(&self) -> Result<Vec<Release>, Self::Error> {
-        self.fan_out(Capability::Rss, |adapter| async move {
-            adapter.latest().await
-        })
+        self.fan_out(
+            Capability::Rss,
+            |adapter| async move { adapter.latest().await },
+        )
         .await
     }
 
@@ -909,7 +1006,7 @@ search:
 #[cfg(test)]
 mod deferred_resolve_routing_tests {
     use super::*;
-    use cellarr_core::{DEFERRED_LINK, IndexerId, Protocol};
+    use cellarr_core::{IndexerId, Protocol, DEFERRED_LINK};
 
     fn deferred_release(indexer_id: IndexerId) -> Release {
         Release {
@@ -963,5 +1060,4 @@ mod deferred_resolve_routing_tests {
             .expect("a resolved release needs no indexer");
         assert_eq!(out.download_url, ready.download_url);
     }
-
 }

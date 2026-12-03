@@ -36,12 +36,22 @@ struct Cli {
 enum Command {
     /// Run the daemon (the default when no subcommand is given).
     Run,
-    /// Import an existing Radarr/Sonarr SQLite database into the cellarr DB.
+    /// Import an existing Radarr, Sonarr or Lidarr SQLite database into the cellarr DB.
     Migrate {
         /// Path(s) to the source *arr database file(s). A Radarr and a Sonarr DB
         /// can be imported together into one unified library set.
         #[arg(required = true, value_name = "SOURCE_DB")]
         sources: Vec<PathBuf>,
+    },
+    /// Copy a live Radarr, Sonarr or Lidarr database to DEST as one consistent
+    /// snapshot, read-only, while the app keeps running. Migrate from the copy.
+    Snapshot {
+        /// The live database (opened read-only, never modified).
+        #[arg(value_name = "SOURCE_DB")]
+        source: PathBuf,
+        /// Where to write the copy; must not exist.
+        #[arg(value_name = "DEST")]
+        dest: PathBuf,
     },
     /// Validate the effective (layered) configuration and print it.
     #[command(name = "config")]
@@ -152,6 +162,19 @@ async fn real_main() -> Result<ExitCode> {
                 .await
                 .map(|()| ExitCode::SUCCESS)
         }
+        Command::Snapshot { source, dest } => {
+            let started = std::time::Instant::now();
+            cellarr_migrate::snapshot(&source.to_string_lossy(), &dest.to_string_lossy())
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+            println!(
+                "snapshot of {} written to {} in {:.0}s",
+                source.display(),
+                dest.display(),
+                started.elapsed().as_secs_f64()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Version => {
             println!("cellarr {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
@@ -181,7 +204,6 @@ struct TracingGuards {
     _otel: Option<otel::OtelGuard>,
 }
 
-#[must_use]
 fn init_tracing(
     filter: &str,
     log_dir: Option<&std::path::Path>,
@@ -261,12 +283,7 @@ async fn run_backfill_quality(config: &Config, dry_run: bool, limit: usize) -> R
 
     let db = Database::connect(&config.database_target())
         .await
-        .with_context(|| {
-            format!(
-                "opening database at {}",
-                config.database_target_redacted()
-            )
-        })?;
+        .with_context(|| format!("opening database at {}", config.database_target_redacted()))?;
     let ranking = cellarr_core::QualityRanking::default();
     let ungraded = db
         .media_files()
@@ -310,14 +327,12 @@ async fn run_migrate(config: &Config, sources: &[PathBuf]) -> Result<()> {
     std::fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("creating data dir {}", config.data_dir.display()))?;
     let db_target = config.database_target();
-    let db = Database::connect(&db_target)
-        .await
-        .with_context(|| {
-            format!(
-                "opening destination database at {}",
-                config.database_target_redacted()
-            )
-        })?;
+    let db = Database::connect(&db_target).await.with_context(|| {
+        format!(
+            "opening destination database at {}",
+            config.database_target_redacted()
+        )
+    })?;
 
     let source_strs: Vec<&str> = sources
         .iter()
@@ -333,7 +348,30 @@ async fn run_migrate(config: &Config, sources: &[PathBuf]) -> Result<()> {
     // held connection — `shutdown` stops it first.)
     db.shutdown().await;
 
+    // A Lidarr-only import has no video libraries to report; its summary is the
+    // music line below.
+    let music_only = report.music.is_some() && report.preview.library_count == 0;
+    if let Some(m) = &report.music {
+        println!(
+            "imported music: {} artists, {} albums, {} tracks, {} track files recognized in place \
+             ({} left out: no track points at them); {} quality profiles, {} metadata profiles, \
+             {} blocklist entries, {} path mappings; {} history rows carried over",
+            m.artists,
+            m.albums,
+            m.tracks,
+            m.track_files,
+            m.unmapped_files,
+            m.quality_profiles,
+            m.metadata_profiles,
+            m.blocklist,
+            m.remote_path_mappings,
+            m.history,
+        );
+    }
     let p = &report.preview;
+    if music_only && p.indexer_count + p.download_client_count == 0 {
+        return Ok(());
+    }
     println!(
         "imported {} libraries, {} content nodes ({} items), {} files, {} identities; \
          {} profiles, {} custom formats, {} indexers, {} download clients ({} file operations)",
@@ -402,14 +440,9 @@ async fn run_managed_config(config: &Config, cmd: ManagedConfigCommand) -> Resul
         std::fs::create_dir_all(&config.data_dir)
             .with_context(|| format!("creating data dir {}", config.data_dir.display()))?;
         let db_target = config.database_target();
-        let db = Database::connect(&db_target)
-            .await
-            .with_context(|| {
-                format!(
-                    "opening database at {}",
-                    config.database_target_redacted()
-                )
-            })?;
+        let db = Database::connect(&db_target).await.with_context(|| {
+            format!("opening database at {}", config.database_target_redacted())
+        })?;
         anyhow::Ok(db)
     };
 

@@ -30,6 +30,9 @@ pub mod error;
 pub mod importlists;
 pub mod indexers;
 pub mod job;
+pub mod music_import;
+pub mod music_lookup;
+pub mod music_sync;
 pub mod notify;
 pub mod runner;
 pub mod scheduler;
@@ -46,7 +49,8 @@ pub use job::{
 };
 pub use notify::{ProviderNotifier, WebhookNotifier, WEBHOOK_KIND, WEBHOOK_URL_FIELD};
 pub use runner::{
-    ManualImportCandidate, ManualImportRequest, ManualImportResult, ManualImportSuggestion,
-    PipelineRunner, RescanReport, ReleaseCandidate, RunOutcome, RunnerConfig,
+    set_staging_roots, ManualImportCandidate, ManualImportRequest, ManualImportResult,
+    ManualImportSuggestion, PipelineRunner, ReleaseCandidate, RescanReport, RunOutcome,
+    RunnerConfig,
 };
 pub use scheduler::{ConcurrencyCaps, CronError, JobHandler, JobResult, Scheduler};

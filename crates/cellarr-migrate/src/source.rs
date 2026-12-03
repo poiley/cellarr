@@ -22,6 +22,9 @@ pub enum SourceKind {
     Radarr,
     /// Sonarr — a TV (series/season/episode) library.
     Sonarr,
+    /// Lidarr — a music library. Read by `crate::lidarr`, which streams the
+    /// library rather than mapping it into an in-memory install.
+    Lidarr,
 }
 
 impl SourceKind {
@@ -31,6 +34,7 @@ impl SourceKind {
         match self {
             SourceKind::Radarr => "radarr",
             SourceKind::Sonarr => "sonarr",
+            SourceKind::Lidarr => "lidarr",
         }
     }
 }
@@ -83,6 +87,29 @@ async fn open_readonly(path: &str) -> Result<SqlitePool> {
     Ok(pool)
 }
 
+/// Copy a live *arr database to `dest` as one consistent snapshot.
+///
+/// The app keeps running and writing while a migration reads, and the readers
+/// issue many queries over minutes, so reading the live file directly could see
+/// an album without its tracks, or a file without its album. `VACUUM INTO` runs
+/// in one read transaction on a read-only connection: the copy is the database
+/// as of a single instant, no write lock is taken (in WAL mode the app's writes
+/// carry on), and the source is never modified. `dest` must not exist.
+pub async fn snapshot(source: &str, dest: &str) -> Result<()> {
+    if std::path::Path::new(dest).exists() {
+        return Err(crate::MigrationError::Snapshot(format!(
+            "{dest} already exists; refusing to overwrite it"
+        )));
+    }
+    let pool = open_readonly(source).await?;
+    sqlx::query("VACUUM INTO ?1")
+        .bind(dest)
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+    Ok(())
+}
+
 /// Whether a table exists in the source schema.
 async fn table_exists(pool: &SqlitePool, name: &str) -> Result<bool> {
     let row = sqlx::query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1")
@@ -96,6 +123,9 @@ async fn table_exists(pool: &SqlitePool, name: &str) -> Result<bool> {
 async fn detect_kind(pool: &SqlitePool, path: &str) -> Result<SourceKind> {
     // Radarr is identified first by its `Movies` table; Sonarr by the
     // `Series` + `Episodes` pair (a Radarr DB has neither).
+    if crate::lidarr::is_lidarr(pool).await? {
+        return Ok(SourceKind::Lidarr);
+    }
     let has_movies = table_exists(pool, "Movies").await?;
     let has_series = table_exists(pool, "Series").await?;
     let has_episodes = table_exists(pool, "Episodes").await?;
@@ -108,14 +138,10 @@ async fn detect_kind(pool: &SqlitePool, path: &str) -> Result<SourceKind> {
     }
 
     // Recognize Lidarr's marker so the error is informative rather than opaque.
-    let lidarr_hint = if table_exists(pool, "Artists").await? {
-        " (looks like Lidarr, which is not yet supported)"
-    } else {
-        ""
-    };
     Err(MigrationError::Unrecognized {
         path: path.to_string(),
-        detail: format!("no Movies or Series/Episodes marker tables found{lidarr_hint}"),
+        detail: "no Movies, Series/Episodes or Artists/AlbumReleases marker tables found"
+            .to_string(),
     })
 }
 

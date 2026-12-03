@@ -48,6 +48,9 @@ use cellarr_media::{
 /// - `gone-dl`      → `NotFound` error (gone → blocklist).
 /// - `healthy-dl`   → Downloading with peers (leave).
 /// - `peerless-dl`  → Downloading with zero peers (leave if young, blocklist if aged).
+/// Every `remove` the fake client received, as `(download id, delete_data)`.
+static REMOVED: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
+
 struct ReconcileClient {
     completed_path: String,
 }
@@ -74,10 +77,16 @@ impl cellarr_core::DownloadClient for ReconcileClient {
             error_string: None,
         };
         match id {
-            "completed-dl" => Ok(DownloadStatus {
+            "completed-dl" | "slskd-completed" => Ok(DownloadStatus {
                 content_path: Some(self.completed_path.clone()),
                 ..base(DownloadState::Completed, 1.0, Some(0))
             }),
+            // 100% but still "downloading" (a sidecar that never staged it).
+            "full-dl" => Ok(DownloadStatus {
+                content_path: Some(self.completed_path.clone()),
+                ..base(DownloadState::Downloading, 1.0, None)
+            }),
+            "full-nopath-dl" => Ok(base(DownloadState::Downloading, 1.0, None)),
             "failed-dl" => Ok(base(DownloadState::Failed, 0.0, Some(1))),
             "gone-dl" => Err(cellarr_download::DownloadError::NotFound(id.into())),
             "healthy-dl" => Ok(base(DownloadState::Downloading, 0.5, Some(10))),
@@ -85,7 +94,8 @@ impl cellarr_core::DownloadClient for ReconcileClient {
             _ => Ok(base(DownloadState::Downloading, 0.0, None)),
         }
     }
-    async fn remove(&self, _id: &str, _delete: bool) -> Result<(), Self::Error> {
+    async fn remove(&self, id: &str, delete: bool) -> Result<(), Self::Error> {
+        REMOVED.lock().unwrap().push((id.to_string(), delete));
         Ok(())
     }
 }
@@ -724,6 +734,48 @@ async fn reconcile_blocklists_a_download_that_made_no_progress() {
     assert_eq!(db.blocklist().list().await.unwrap().len(), 1);
 }
 
+/// A download stuck at 100% "downloading" whose files exist on disk is imported
+/// rather than reaped; one at 100% with no path is left alone, never blocklisted.
+#[tokio::test]
+async fn reconcile_imports_a_full_download_stuck_as_downloading() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("cellarr.sqlite");
+    let db = Database::open(db_path.to_str().unwrap()).await.unwrap();
+    let download_dir = tmp.path().join("downloads");
+    std::fs::create_dir_all(&download_dir).unwrap();
+    let downloaded = download_dir.join("The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv");
+    std::fs::write(&downloaded, b"synthetic movie bytes").unwrap();
+    let library_root = tmp.path().join("library/movies");
+    std::fs::create_dir_all(&library_root).unwrap();
+
+    let node = seed_movie(&db).await;
+    let grab = seed_grab(&db, &node, "full-dl").await;
+    let h = handler(
+        &db,
+        &node,
+        downloaded.to_string_lossy().into_owned(),
+        library_root.clone(),
+    );
+    let _ = h.handle(&JobKind::ReconcileDownloads).await;
+    assert_eq!(status_of(&db, grab).await, GrabStatus::Imported);
+    assert!(find_one_file(&library_root).is_some());
+}
+
+#[tokio::test]
+async fn reconcile_never_reaps_a_full_download_without_a_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("cellarr.sqlite");
+    let db = Database::open(db_path.to_str().unwrap()).await.unwrap();
+    let node = seed_movie(&db).await;
+    let grab = seed_grab(&db, &node, "full-nopath-dl").await;
+    let h = handler(&db, &node, String::new(), tmp.path().to_path_buf());
+    let _ = h.handle(&JobKind::ReconcileDownloads).await;
+    backdate_progress(&db_path, grab, 4).await;
+    let _ = h.handle(&JobKind::ReconcileDownloads).await;
+    assert_eq!(status_of(&db, grab).await, GrabStatus::Sent);
+    assert!(db.blocklist().list().await.unwrap().is_empty());
+}
+
 /// A download whose progress ADVANCES is left alone: the stall timer resets to the
 /// new high-water mark, so a slow-but-live transfer is never killed.
 #[tokio::test]
@@ -953,4 +1005,40 @@ fn find_one_file(root: &std::path::Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// After a successful import, a Soulseek download's transfers are removed from
+/// slskd (data kept).
+#[tokio::test]
+async fn reconcile_removes_an_imported_soulseek_download_keeping_the_data() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::open(tmp.path().join("cellarr.sqlite").to_str().unwrap())
+        .await
+        .unwrap();
+    let download_dir = tmp.path().join("downloads");
+    std::fs::create_dir_all(&download_dir).unwrap();
+    let downloaded = download_dir.join("The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv");
+    std::fs::write(&downloaded, b"synthetic movie bytes").unwrap();
+    let library_root = tmp.path().join("library/movies");
+    std::fs::create_dir_all(&library_root).unwrap();
+
+    let node = seed_movie(&db).await;
+    // Fake client answers by exact id; the slskd prefix is what the pipeline keys on.
+    let grab = seed_grab(&db, &node, "slskd-completed").await;
+    let h = handler(
+        &db,
+        &node,
+        downloaded.to_string_lossy().into_owned(),
+        library_root,
+    );
+    assert!(matches!(
+        h.handle(&JobKind::ReconcileDownloads).await,
+        JobResult::Success
+    ));
+    assert_eq!(status_of(&db, grab).await, GrabStatus::Imported);
+    let removed = REMOVED.lock().unwrap().clone();
+    assert!(
+        removed.contains(&("slskd-completed".to_string(), false)),
+        "slskd transfers removed, data kept: {removed:?}"
+    );
 }

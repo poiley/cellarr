@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex};
 use crate::dialect::{pq, DbPool};
 use async_trait::async_trait;
 use cellarr_core::repo::{ContentRepository, DeletedContent};
-use cellarr_core::{MissingReason, MissingSummary};
 use cellarr_core::{
     ContentId, ContentKind, ContentMetadata, ContentNode, ContentRef, Coordinates, LibraryId,
     MediaType, SeriesType, TitleId,
 };
+use cellarr_core::{MissingReason, MissingSummary};
 use sqlx::Row;
 
 use crate::convert::parse_uuid;
@@ -48,7 +48,7 @@ impl ContentRepo {
              FROM content c
              LEFT JOIN upgrade_search u ON u.content_id = c.id
              WHERE c.monitored = 1
-               AND c.kind IN ('movie', 'episode', 'track', 'book')
+               AND c.kind IN ('movie', 'episode', 'album', 'book')
                AND EXISTS (
                    SELECT 1 FROM content_file cf WHERE cf.content_id = c.id
                )
@@ -80,11 +80,9 @@ impl ContentRepo {
         .fetch_optional(&self.pool)
         .await?;
 
-        let rows = sqlx::query(&pq(
-            "SELECT decision FROM decision_log
+        let rows = sqlx::query(&pq("SELECT decision FROM decision_log
              WHERE content_id = ?1 AND decision IS NOT NULL
-             ORDER BY at DESC LIMIT 500",
-        ))
+             ORDER BY at DESC LIMIT 500"))
         .bind(&key)
         .fetch_all(&self.pool)
         .await?;
@@ -176,7 +174,7 @@ impl ContentRepo {
                  FROM content c
                  LEFT JOIN content s ON s.id = c.parent_id AND s.kind = 'season'
                  WHERE c.monitored = 1
-                   AND c.kind IN ('movie', 'episode', 'track', 'book')
+                   AND c.kind IN ('movie', 'episode', 'album', 'book')
                    AND NOT EXISTS (
                        SELECT 1 FROM content_file cf WHERE cf.content_id = c.id
                    )
@@ -369,13 +367,11 @@ impl ContentRepo {
     /// # Errors
     /// Returns a [`DbError`] on query failure.
     pub async fn series_due_for_refresh(&self, limit: usize) -> Result<Vec<ContentId>> {
-        let rows = sqlx::query(&pq(
-            "SELECT c.id FROM content c
+        let rows = sqlx::query(&pq("SELECT c.id FROM content c
              LEFT JOIN series_refresh sr ON sr.content_id = c.id
              WHERE c.kind = 'series'
              ORDER BY (sr.resolved_at IS NULL) DESC, sr.resolved_at ASC
-             LIMIT ?1",
-        ))
+             LIMIT ?1"))
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?;
@@ -775,10 +771,8 @@ impl ContentRepo {
         self.writer
             .submit(move |conn| {
                 Box::pin(async move {
-                    sqlx::query(&pq(
-                        "UPDATE series_meta SET aliases = ?2
-                         WHERE title_id = (SELECT title_id FROM content WHERE id = ?1)",
-                    ))
+                    sqlx::query(&pq("UPDATE series_meta SET aliases = ?2
+                         WHERE title_id = (SELECT title_id FROM content WHERE id = ?1)"))
                     .bind(&id)
                     .bind(&json)
                     .execute(&mut *conn)
@@ -803,12 +797,11 @@ impl ContentRepo {
         // Bounded walk: series → season → episode is three levels; cap well above.
         for _ in 0..8 {
             let Some(c) = cur.take() else { break };
-            let Some(row) = sqlx::query(&pq(
-                "SELECT parent_id, title_id FROM content WHERE id = ?1",
-            ))
-            .bind(&c)
-            .fetch_optional(&self.pool)
-            .await?
+            let Some(row) =
+                sqlx::query(&pq("SELECT parent_id, title_id FROM content WHERE id = ?1"))
+                    .bind(&c)
+                    .fetch_optional(&self.pool)
+                    .await?
             else {
                 break;
             };
@@ -821,13 +814,12 @@ impl ContentRepo {
         let Some(tid) = title_id else {
             return Ok(Vec::new());
         };
-        let json: Option<String> = sqlx::query(&pq(
-            "SELECT aliases FROM series_meta WHERE title_id = ?1",
-        ))
-        .bind(&tid)
-        .fetch_optional(&self.pool)
-        .await?
-        .and_then(|r| r.try_get::<Option<String>, _>("aliases").ok().flatten());
+        let json: Option<String> =
+            sqlx::query(&pq("SELECT aliases FROM series_meta WHERE title_id = ?1"))
+                .bind(&tid)
+                .fetch_optional(&self.pool)
+                .await?
+                .and_then(|r| r.try_get::<Option<String>, _>("aliases").ok().flatten());
         Ok(json
             .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
             .unwrap_or_default())
@@ -857,10 +849,11 @@ impl ContentRepo {
         let mut title_id: Option<String> = None;
         for _ in 0..8 {
             let Some(c) = cur.take() else { break };
-            let Some(row) = sqlx::query(&pq("SELECT parent_id, title_id FROM content WHERE id = ?1"))
-                .bind(&c)
-                .fetch_optional(&self.pool)
-                .await?
+            let Some(row) =
+                sqlx::query(&pq("SELECT parent_id, title_id FROM content WHERE id = ?1"))
+                    .bind(&c)
+                    .fetch_optional(&self.pool)
+                    .await?
             else {
                 break;
             };
@@ -1359,8 +1352,8 @@ impl ContentRepo {
                             .bind(cid)
                             .fetch_optional(&mut *conn)
                             .await?;
-                        if let Some(tid) =
-                            row.and_then(|r| r.try_get::<Option<String>, _>("title_id").ok().flatten())
+                        if let Some(tid) = row
+                            .and_then(|r| r.try_get::<Option<String>, _>("title_id").ok().flatten())
                         {
                             if !title_ids.contains(&tid) {
                                 title_ids.push(tid);
@@ -1610,8 +1603,16 @@ impl ContentRepository for ContentRepo {
         // Mirrors `upgrade_candidates`. Portable
         // across SQLite and Postgres (`searched_at IS NULL` yields 1/0 / true-false;
         // DESC puts the never-searched first).
-        let rows = sqlx::query(&pq(
-            "WITH wholly_missing AS (
+        //
+        // MUSIC is acquired an album at a time, so the album is the unit and its
+        // tracks never are: an album is missing while it holds no file (a track's
+        // file is linked to its album as well as to the track). Two things keep an
+        // album out of the sweep that have no video counterpart: an unmonitored
+        // artist silences every album under it, and an album whose release date is
+        // still in the future cannot have been published yet.
+        let now = time::OffsetDateTime::now_utc();
+        let today = now.date().to_string();
+        let rows = sqlx::query(&pq("WITH wholly_missing AS (
                  SELECT s.id AS season_id
                  FROM content s
                  JOIN content e ON e.parent_id = s.id AND e.kind = 'episode' AND e.monitored = 1
@@ -1627,7 +1628,7 @@ impl ContentRepository for ContentRepo {
              WHERE c.monitored = 1
                AND (
                      (
-                       c.kind IN ('movie', 'episode', 'track', 'book')
+                       c.kind IN ('movie', 'episode', 'album', 'book')
                        AND NOT EXISTS (
                            SELECT 1 FROM content_file cf WHERE cf.content_id = c.id
                        )
@@ -1635,13 +1636,26 @@ impl ContentRepository for ContentRepo {
                            c.kind = 'episode'
                            AND c.parent_id IN (SELECT season_id FROM wholly_missing)
                        )
+                       AND NOT (
+                           c.kind = 'album'
+                           AND (
+                               EXISTS (
+                                   SELECT 1 FROM content artist
+                                   WHERE artist.id = c.parent_id AND artist.monitored = 0
+                               )
+                               OR EXISTS (
+                                   SELECT 1 FROM album_meta al
+                                   WHERE al.content_id = c.id AND al.release_date > ?2
+                               )
+                           )
+                       )
                      )
                      OR c.id IN (SELECT season_id FROM wholly_missing)
                    )
                AND (m.next_due_at IS NULL OR m.next_due_at <= ?1)
-             ORDER BY (m.searched_at IS NULL) DESC, m.searched_at ASC, RANDOM()",
-        ))
-        .bind(crate::convert::format_time(time::OffsetDateTime::now_utc())?)
+             ORDER BY (m.searched_at IS NULL) DESC, m.searched_at ASC, RANDOM()"))
+        .bind(crate::convert::format_time(now)?)
+        .bind(today)
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()

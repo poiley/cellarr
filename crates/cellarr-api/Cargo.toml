@@ -7,12 +7,15 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+cellarr-plugins = { workspace = true, features = ["sidecar"] }
 cellarr-core.workspace = true
 cellarr-db.workspace = true
 cellarr-decide.workspace = true
 cellarr-fs.workspace = true
 cellarr-indexers.workspace = true
+cellarr-download.workspace = true
 cellarr-jobs.workspace = true
+cellarr-meta.workspace = true
 cellarr-parse.workspace = true
 axum = { workspace = true }
 tokio.workspace = true

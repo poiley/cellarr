@@ -59,6 +59,9 @@ impl CachedArtwork {
 /// The injected dependency bundle for the API.
 #[derive(Clone)]
 pub struct AppState {
+    /// Shadow mode: the API refuses every write (it serves reads only), so a copy
+    /// of a live install can run beside it and be compared without acting.
+    pub read_only: bool,
     /// The persistence layer (reads via repos, writes via the writer-actor).
     pub db: Database,
     /// The live push-event bus, driven by real domain transitions.
@@ -135,6 +138,10 @@ pub struct AppState {
     /// leaves the `/api/v3/log/file` surface reporting no log files; the daemon
     /// injects the reader bound to the rolling appender's directory.
     pub log_files: Option<Arc<crate::logfile::LogFiles>>,
+    /// The music catalogue (MusicBrainz sync), when music is configured.
+    pub music: Option<Arc<dyn cellarr_jobs::music_sync::MusicCatalogue>>,
+    /// The Lidarr-face command log: integer-id commands over scheduler jobs.
+    pub lidarr_commands: Arc<crate::lidarr::CommandLog>,
 }
 
 impl AppState {
@@ -185,6 +192,7 @@ impl AppState {
             release_search: None,
             release_grab: None,
             manual_import: None,
+            read_only: false,
             import_list_sync: None,
             queue_client: None,
             download_client_probe: None,
@@ -193,6 +201,8 @@ impl AppState {
             recycle_bin_path: None,
             backup: None,
             log_files: None,
+            music: None,
+            lidarr_commands: Arc::new(crate::lidarr::CommandLog::default()),
         }
     }
 
@@ -200,6 +210,13 @@ impl AppState {
     /// v3 lookup/list resources resolve real titles and external ids. Builder
     /// form so the base [`AppState::new`] stays zero-config (offline) and tests
     /// can opt a mock in.
+    /// Attach the music catalogue the Lidarr face adds artists through.
+    #[must_use]
+    pub fn with_music(mut self, music: Arc<dyn cellarr_jobs::music_sync::MusicCatalogue>) -> Self {
+        self.music = Some(music);
+        self
+    }
+
     #[must_use]
     pub fn with_metadata(mut self, metadata: Arc<dyn MetadataLookup>) -> Self {
         self.metadata = Some(metadata);
@@ -223,6 +240,13 @@ impl AppState {
     #[must_use]
     pub fn with_release_grab(mut self, release_grab: Arc<dyn ReleaseGrab>) -> Self {
         self.release_grab = Some(release_grab);
+        self
+    }
+
+    /// Serve reads only (shadow mode).
+    #[must_use]
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
         self
     }
 

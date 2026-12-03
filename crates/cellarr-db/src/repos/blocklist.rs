@@ -5,10 +5,10 @@
 //! filter/order on are mirrored. `add` is idempotent on `(content_id,
 //! release_key)` so re-blocklisting the same release refreshes the row.
 
+use crate::dialect::{pq, DbPool};
 use async_trait::async_trait;
 use cellarr_core::blocklist::{release_key, BlocklistEntry, BlocklistRepository};
 use cellarr_core::{ContentId, Release};
-use crate::dialect::{pq, DbPool};
 use sqlx::Row;
 
 use crate::error::{DbError, Result};
@@ -45,16 +45,14 @@ impl BlocklistRepository for BlocklistRepo {
                     // Idempotent on (content_id, release_key): a repeated failure
                     // for the same release refreshes the reason/time, never
                     // duplicates the row.
-                    sqlx::query(&pq(
-                        "INSERT INTO blocklist
+                    sqlx::query(&pq("INSERT INTO blocklist
                             (id, content_id, release_key, title, reason, blocklisted_at, body)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                          ON CONFLICT(content_id, release_key) DO UPDATE SET
                             title = excluded.title,
                             reason = excluded.reason,
                             blocklisted_at = excluded.blocklisted_at,
-                            body = excluded.body"),
-                    )
+                            body = excluded.body"))
                     .bind(id)
                     .bind(content_id)
                     .bind(key)
@@ -71,22 +69,27 @@ impl BlocklistRepository for BlocklistRepo {
     }
 
     async fn is_blocklisted(&self, content_id: ContentId, release: &Release) -> Result<bool> {
+        // A release is blocklisted by its identity key, or by its title: a title
+        // is the only identity a blocklist imported from another manager carries
+        // (it recorded the release name, not the indexer's guid).
         let key = release_key(release);
-        let row = sqlx::query(&pq(
-            "SELECT 1 FROM blocklist WHERE content_id = ?1 AND release_key = ?2 LIMIT 1"),
-        )
+        let title_key = release.title.trim().to_ascii_lowercase();
+        let row = sqlx::query(&pq("SELECT 1 FROM blocklist
+             WHERE content_id = ?1 AND (release_key = ?2 OR release_key = ?3) LIMIT 1"))
         .bind(content_id.to_string())
         .bind(key)
+        .bind(title_key)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.is_some())
     }
 
     async fn list(&self) -> Result<Vec<BlocklistEntry>> {
-        let rows =
-            sqlx::query(&pq("SELECT id, body FROM blocklist ORDER BY blocklisted_at DESC, id ASC"))
-                .fetch_all(&self.pool)
-                .await?;
+        let rows = sqlx::query(&pq(
+            "SELECT id, body FROM blocklist ORDER BY blocklisted_at DESC, id ASC",
+        ))
+        .fetch_all(&self.pool)
+        .await?;
         rows.into_iter()
             .map(|row| {
                 let id: String = row.try_get("id")?;

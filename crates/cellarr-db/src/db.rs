@@ -22,10 +22,26 @@ use crate::dialect::DbPool;
 use crate::error::Result;
 use crate::repos::{
     AuthRepo, BlocklistRepo, CacheRepo, ConfigRepo, ContentRepo, DecisionLogRepo, GrabRepo,
-    HistoryRepo, ImportListRepo, ManagedConfigRepo, MediaFileRepo, PendingReleaseRepo, ProfileRepo,
-    SubtitleRepo, TagRepo,
+    HistoryRepo, ImportListRepo, ManagedConfigRepo, MediaFileRepo, MusicRepo, PendingReleaseRepo,
+    ProfileRepo, SubtitleRepo, TagRepo,
 };
 use crate::writer::{WriterHandle, WriterShutdown};
+
+/// The page cache each SQLite connection keeps, in KiB.
+///
+/// 16 MiB by default; the pool has up to nine connections, so the worst case is
+/// about 150 MiB however large the database. Raise it with `CELLARR_DB_CACHE_MIB`
+/// when the file sits on slow network storage and the working set is large.
+#[cfg(not(feature = "postgres"))]
+fn page_cache_kib() -> u64 {
+    const DEFAULT_MIB: u64 = 16;
+    let mib = std::env::var("CELLARR_DB_CACHE_MIB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|m| *m > 0)
+        .unwrap_or(DEFAULT_MIB);
+    mib * 1024
+}
 
 /// Default bound on the writer channel: enough to absorb normal write bursts
 /// without unbounded memory growth.
@@ -75,10 +91,7 @@ impl Database {
     /// Returns a [`crate::DbError`] on connect or migration failure.
     #[cfg(feature = "postgres")]
     pub async fn connect(url: &str) -> Result<Self> {
-        let pool = PgPoolOptions::new()
-            .max_connections(8)
-            .connect(url)
-            .await?;
+        let pool = PgPoolOptions::new().max_connections(8).connect(url).await?;
         sqlx::migrate!("./migrations/postgres").run(&pool).await?;
         let (writer, shutdown) = WriterHandle::spawn(pool.clone(), DEFAULT_WRITER_BOUND);
         Ok(Self {
@@ -109,8 +122,8 @@ impl Database {
     pub async fn connect_test_schema(url: &str, schema: &str) -> Result<Self> {
         use std::str::FromStr;
 
-        use sqlx::Executor;
         use sqlx::postgres::PgConnectOptions;
+        use sqlx::Executor;
 
         // A schema name is an identifier, not a bind parameter, so it is
         // interpolated into DDL below. The test-support helper only ever passes a
@@ -127,10 +140,7 @@ impl Database {
         // Create the schema once on a throwaway connection (still on the default
         // search_path), dropping anything stale so a reused name starts clean.
         {
-            let bootstrap = PgPoolOptions::new()
-                .max_connections(1)
-                .connect(url)
-                .await?;
+            let bootstrap = PgPoolOptions::new().max_connections(1).connect(url).await?;
             bootstrap
                 .execute(format!("DROP SCHEMA IF EXISTS {schema} CASCADE").as_str())
                 .await?;
@@ -180,14 +190,15 @@ impl Database {
             .busy_timeout(Duration::from_secs(5))
             .foreign_keys(true)
             .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
-            // Give each connection a page cache large enough to hold the whole
-            // working set in memory. The database file can live on high-latency
-            // storage (a homelab NAS mount reaches it over CIFS), where every
-            // uncached page read is a network round-trip; a 2 MB default cache
-            // turned list endpoints into thousands of round-trips and multi-second
-            // loads. A generous cache means a connection reads each page from the
-            // network at most once, then serves it from RAM.
-            .pragma("cache_size", "-65536")
+            // Each connection gets its own page cache (see `page_cache_kib`). The
+            // database file can live on high-latency storage (a network mount
+            // reaches it over CIFS), where every uncached page read is a network
+            // round-trip and a 2 MB default cache turned list endpoints into
+            // thousands of them; a cache sized to the working set means a connection
+            // reads each page from the network at most once. On local disk a small
+            // cache is enough, and the pool multiplies it by its connection count,
+            // so it is tunable (`CELLARR_DB_CACHE_MIB`).
+            .pragma("cache_size", format!("-{}", page_cache_kib()))
             // Keep sort/temp b-trees (ORDER BY, GROUP BY spills) in memory rather
             // than materializing them onto the (possibly networked) DB directory.
             .pragma("temp_store", "MEMORY");
@@ -385,6 +396,18 @@ impl Database {
     #[must_use]
     pub fn media_files(&self) -> MediaFileRepo {
         MediaFileRepo::new(self.pool.clone(), self.writer.clone())
+    }
+
+    /// The music repository (artists, albums, tracks, track files).
+    #[must_use]
+    pub fn music(&self) -> MusicRepo {
+        MusicRepo::new(self.pool.clone(), self.writer.clone())
+    }
+
+    /// The per-root-folder defaults for new artists (Lidarr's `RootFolders`).
+    #[must_use]
+    pub fn root_folder_defaults(&self) -> crate::repos::RootFolderDefaultsRepo {
+        crate::repos::RootFolderDefaultsRepo::new(self.pool.clone(), self.writer.clone())
     }
 
     /// The subtitle repository.
