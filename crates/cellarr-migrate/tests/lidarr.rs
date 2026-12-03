@@ -478,7 +478,7 @@ async fn applemusicarr_rows_keep_their_plugin_fields_for_the_native_kind() {
     // The plugin's own settings JSON (camelCase), plus one row in PascalCase.
     // The token values are placeholders, not credentials.
     for sql in [
-        r#"INSERT INTO DownloadClients VALUES (8, 1, 'AppleMusicarr', 'AppleMusicarrDownloadClient', '{"downloadPath":"/data/torrents/apple","preferredQuality":1,"decryptorUrl":"http://applemusic-decryptor.lidarr.svc.cluster.local:8080/","decryptorTimeoutMinutes":180,"developerToken":"dev-placeholder","musicUserToken":"user-placeholder","storefront":"us","musicCategory":"music"}', 'AppleMusicarrDownloadClientSettings', 3, 1, 1, '[]')"#,
+        r#"INSERT INTO DownloadClients VALUES (8, 1, 'AppleMusicarr', 'AppleMusicarrDownloadClient', '{"downloadPath":"/data/torrents/apple","preferredQuality":1,"decryptorUrl":"http://applemusic-decryptor:8080/","decryptorTimeoutMinutes":180,"developerToken":"dev-placeholder","musicUserToken":"user-placeholder","storefront":"us","musicCategory":"music"}', 'AppleMusicarrDownloadClientSettings', 3, 1, 1, '[]')"#,
         r#"INSERT INTO Indexers VALUES (8, 'AppleMusicarr', 'AppleMusicarrIndexer', '{"baseUrl":"https://api.music.apple.com/v1/","DeveloperToken":"dev-placeholder","Storefront":"gb","earlyReleaseLimit":14,"searchLimit":25}', 'AppleMusicarrIndexerSettings', 0, 0, 1, 25, '[]', 0)"#,
     ] {
         sqlx::query(sql).execute(&pool).await.unwrap();
@@ -491,7 +491,7 @@ async fn applemusicarr_rows_keep_their_plugin_fields_for_the_native_kind() {
     assert_eq!(dc.kind, "applemusicarrdownloadclient");
     assert_eq!(
         dc.settings["decryptorUrl"],
-        "http://applemusic-decryptor.lidarr.svc.cluster.local:8080"
+        "http://applemusic-decryptor:8080"
     );
     assert_eq!(dc.settings["downloadPath"], "/data/torrents/apple");
     assert_eq!(dc.category, "music");

@@ -405,7 +405,10 @@ fn routes(state: AppState) -> Router {
         .route("/command", get(command::list).post(command::create))
         .route("/command/{id}", get(command::get).delete(command::cancel))
         .with_state(fs.clone())
-        .layer(middleware::from_fn_with_state(state, require_api_key_strict))
+        .layer(middleware::from_fn_with_state(
+            state,
+            require_api_key_strict,
+        ))
         .fallback(not_found)
         .layer(middleware::from_fn(compat))
         .layer(middleware::from_fn(version_header))

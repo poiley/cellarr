@@ -2362,7 +2362,7 @@ fn apple_template(client: bool) -> Value {
             "Decryptor URL",
             "textbox",
             json!(""),
-            "The applemusic-decryptor service, e.g. http://applemusic-decryptor.lidarr.svc.cluster.local:8080. All decryption happens there",
+            "The applemusic-decryptor service, e.g. http://applemusic-decryptor:8080. All decryption happens there",
             false,
         ));
         fields.push(field(

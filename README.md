@@ -65,6 +65,29 @@ These constrain every decision. An agent proposing anything that violates one of
   (Overseerr/Jellyseerr, Notifiarr, etc.) work without modification.
 - **UI is exclusively Sacred/SRCL components.**
 
+## Running cellarr as a Lidarr replacement
+
+cellarr migrates a Lidarr database and serves the Lidarr v1 API, so Prowlarr, Octo and scripts can
+point at it unchanged. The path is staged and nothing is destructive until the last step.
+
+- **Shadow mode.** `CELLARR_SHADOW=true` runs a read-only copy next to a live Lidarr: no jobs, no
+  writes, every non-GET refused. See [`docs/19-lidarr-compat.md`](docs/19-lidarr-compat.md).
+- **Parity diff.** `scripts/lidarr-shadow-diff LIDARR_URL CELLARR_URL` compares the two by id with
+  GET requests only (artists, albums and pressings, track files, wanted, queue, config). It exits 1
+  on any difference, classifies understood ones with `--known`, and reports changes Lidarr made
+  after the snapshot as drift with `--snapshot-at`.
+- **Gate.** Rehearse the download clients on a throwaway instance, get consecutive clean diffs on the
+  exact build you will run, then a final full diff with 0 differences.
+- **Cutover.** Stop Lidarr, re-sync from its stopped database, start cellarr live, repoint clients.
+- **Rollback.** Lidarr's database and files are never modified, so rolling back is pointing the
+  service back at Lidarr.
+- **Downloads.** Soulseek (talking to slskd directly) and Apple Music (via a decryptor service) have
+  native download clients; other Lidarr plugins run through an optional sidecar, see
+  [`docs/20-plugins.md`](docs/20-plugins.md).
+
+Measured numbers, with caveats and what is not yet verified, are in
+[`docs/benchmarks.md`](docs/benchmarks.md).
+
 ## Repository layout (planned)
 
 ```

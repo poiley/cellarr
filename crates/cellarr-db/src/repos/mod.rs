@@ -34,11 +34,11 @@ pub use config::ConfigRepo;
 pub use content::ContentRepo;
 pub use decision_log::DecisionLogRepo;
 pub use grab::GrabRepo;
-pub use music::WantedCache;
 pub use history::HistoryRepo;
 pub use import_list::ImportListRepo;
 pub use managed_config::{ManagedConfigRepo, ManagedEntity};
 pub use media_file::MediaFileRepo;
+pub use music::WantedCache;
 pub use music::{
     AlbumSort, AlbumWithArtist, MusicHistoryFilter, MusicHistoryRow, MusicRepo, MusicStats,
     NewAlbum, NewArtist, NewRelease, NewTrack,

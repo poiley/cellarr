@@ -177,7 +177,7 @@ is; PascalCase spellings are accepted too.
 | `baseUrl` | indexer/client | `https://api.music.apple.com/v1/` | API base; the default is swapped for `amp-api.music.apple.com` when the token is the web player's (`iss` = `AMPWebPlay`), with its `Origin`/`Referer` and `media-user-token` cookie |
 | `earlyReleaseLimit` | indexer | 14 | ignore albums releasing further ahead (days); `null` = no window |
 | `searchLimit` | indexer | 25 | albums per query, 1-100 |
-| `decryptorUrl` | client | required | e.g. `http://applemusic-decryptor.lidarr.svc.cluster.local:8080` |
+| `decryptorUrl` | client | required | e.g. `http://applemusic-decryptor:8080` |
 | `downloadPath` | client | `/data/torrents/apple` | the decryptor's `OUTPUT_DIR` volume, as cellarr sees it |
 | `preferredQuality` | client | AAC 256 | only for a link that names no quality |
 | `decryptorTimeoutMinutes` | client | 180 | an unfinished job older than this fails |

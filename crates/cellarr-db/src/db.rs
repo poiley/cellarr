@@ -191,7 +191,7 @@ impl Database {
             .foreign_keys(true)
             .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
             // Each connection gets its own page cache (see `page_cache_kib`). The
-            // database file can live on high-latency storage (a homelab NAS mount
+            // database file can live on high-latency storage (a network mount
             // reaches it over CIFS), where every uncached page read is a network
             // round-trip and a 2 MB default cache turned list endpoints into
             // thousands of them; a cache sized to the working set means a connection
