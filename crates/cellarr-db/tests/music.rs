@@ -793,6 +793,7 @@ async fn wanted_pages_slice_one_ordering_and_follow_every_write() {
 /// Timing harness for `wanted/missing` on a large database; not a regression test.
 /// `CELLARR_WANTED_BENCH_DB=<migrated sqlite file> cargo test --release -p cellarr-db
 /// --test music wanted_bench -- --ignored --nocapture`
+#[cfg(not(feature = "postgres"))]
 #[tokio::test]
 #[ignore = "needs CELLARR_WANTED_BENCH_DB, a large pre-populated database"]
 async fn wanted_bench() {
