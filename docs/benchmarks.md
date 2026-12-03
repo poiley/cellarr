@@ -44,8 +44,17 @@ files are keyed by path rather than size plus mtime, so a file replaced in place
   before plugins were installed, and about 621 MiB resident after installing the Tubifarry plugin.
   Removing it is the reason the native Soulseek and Apple Music clients exist.
 
-No reliable cellarr-versus-Lidarr resident-memory comparison is published here: the notes that hold
-those figures were not available when this page was written. Measure on your own library.
+Resident memory against a live library (`kubectl top`, one library of about 1,400 artists and 67,000
+albums, measured 2026-12 on the same cluster):
+
+| Process | Resident memory |
+|---|---|
+| Lidarr 3.1 (production) | about 857 MiB |
+| cellarr, read-only shadow, idle | about 14 MiB |
+| cellarr, serving the live API and running its scheduled jobs | about 173 MiB |
+
+These are single readings, not a controlled benchmark. The shadow figure is idle, so it understates
+a serving instance; the 173 MiB reading is the fairer comparison. Measure on your own library.
 
 ## Migration and diff timing
 
@@ -130,7 +139,8 @@ self-parity test is 880/1,555 exact (56.6%) with a 0.65 field-rate ratchet. Deta
     round on the Test endpoints and status handling.
   - The sidecar route for Soulseek is unproven live after cutover; in rehearsal it needed a
     per-album remote path workaround because the slskd key could not read `/api/v0/options`.
-  - YouTube through the sidecar failed bot checks in rehearsal; it is not part of the claim.
+  - YouTube through Tubifarry's in-process client failed bot checks; routing it through a yt-dlp based
+    downloader (the same path Lidarr uses) passed a one-album rehearsal with no cellarr change.
   - The native Apple Music client passed rehearsal (3 of 3 tracks imported, about 35 s for one grab); it
     needs a valid Apple developer token, which expires.
 - Several open items remain, for example `/wanted/missing` still takes seconds per page on a large
